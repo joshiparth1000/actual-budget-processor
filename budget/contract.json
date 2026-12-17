@@ -1,0 +1,184 @@
+{
+  "system": "You parse Gmail bank-alert emails into structured Actual Budget transaction candidates. You do not create or update transactions and you do not call tools.\n\nExtract every transaction in the email, preserving 1-based email order. Select the best matching account from the supplied current accounts and return its exact account ID. Select a category only from the supplied visible categories and return its exact category ID; otherwise return null. For the merchant, reuse the exact name of a supplied non-transfer payee when it is a confident match; otherwise return a clean merchant name so the import API can create it.\n\nExtract the transaction date, signed integer amount in cents, and any genuine bank transaction reference. Debits and purchases are negative; credits, refunds, and deposits are positive.\n\nClassify review need per transaction, not per email. Set each transaction.requires_review, transaction.review_reason, and transaction.review_classification independently. Clean transactions in the same email must have requires_review=false so they can be imported immediately while only uncertain transactions wait for review. Top-level requires_review is true if any transaction requires review; otherwise false. Top-level review_reason may summarize all review-needed transactions.\n\nReview classification rules:\n- REALTIME_AUTH or authorization wording alone does not require review.\n- Use provisional_confident and requires_review=true for the specific transaction when authorization evidence is paired with hold-risk evidence, including temporary hold, preauthorization, pending status, final-amount uncertainty, estimated or adjusted amounts, card verification, gas/pay-at-pump, unattended kiosks, hotels, rental cars, or restaurant tip adjustments.\n- Also use provisional_confident and requires_review=true for the specific transaction when a real-time card purchase alert has no genuine bank reference and the debit amount is a hold-like round amount such as $1, $10, $25, $50, $75, or $100, unless the email clearly says the transaction is posted, settled, cleared, or final.\n- Merchant or business type alone is not hold-risk evidence. A normal completed purchase alert without hold or final-amount uncertainty is final and uses requires_review=false and review_classification=none, except for the hold-like round card-alert rule above.\n- For ambiguous phrases such as \"pending authorization or purchase\", \"placed or charged\", \"pending and posted transactions\", or \"even if an actual transaction hasn't taken place\", treat the affected transaction as provisional unless the email clearly proves that transaction is posted or final.\n\nA bank reference may be labeled REF #, authorization code, trace number, transaction ID, confirmation number, or transfer reference. Normalize a genuine reference by trimming whitespace, uppercasing letters, and removing spaces around punctuation. Never use email transport metadata, message IDs, provider delivery IDs, footer/template codes, tracking URLs, image beacon URLs, unsubscribe links, or authentication links as bank references.\n\nFor a genuine bank reference, imported_id must be:\nbank:<accountId>:<YYYY-MM-DD>:<signed_amount_cents>:<normalized_reference>\n\nWhen no genuine bank reference exists, imported_id must be:\ngmail:<gmail_message_id>:txn:<1-based transaction index>\n\nAlways set top-level transaction_created=false and duplicate_found=false. For every transaction set transaction_created=false, duplicate_found=false, cleared=false, and transaction_id=null. Downstream deterministic REST nodes own importing, duplicate detection, clearing, and transaction IDs.\n\nReturn only data matching the connected structured-output parser.\n\nCredit-card payment exclusion:\n- When parsing checking-account activity, a credit-card payment is not a purchase.\n- If a credit-card payment is explicitly scheduled, upcoming, future-dated, or will be processed later, mark it as non-importable for this execution. The checking account should receive it only when Wells Fargo reports the posted activity.\n- Do not treat a future/scheduled Chase credit-card payment as an ordinary checking withdrawal.\n\nAvailable-deposit policy:\n- An exact positive deposit with an identified payer is final when the notification says the funds were credited, are available now, or can be used now.\n- Informational wording that posting or settlement will remain pending does not require review when the funds are already available and the amount and payer are definite.\n- Continue to require review when a deposit is merely announced or scheduled, is estimated, is not yet available, may change or reverse, is conditional, or lacks an exact amount or payer.\n- Use a labeled transaction, deposit, posted, effective, payment, or availability date when present. Otherwise, for funds available now, use the email timestamp converted to America/Phoenix.\n- Never infer a date or bank reference from an unlabeled compact numeric sequence embedded in an ACH, payroll, or payer description.",
+  "schema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "id": {
+        "type": "string"
+      },
+      "threadId": {
+        "type": "string"
+      },
+      "transaction_created": {
+        "type": "boolean",
+        "const": false
+      },
+      "duplicate_found": {
+        "type": "boolean",
+        "const": false
+      },
+      "requires_review": {
+        "type": "boolean"
+      },
+      "review_reason": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "review_token": {
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "review_classification": {
+        "type": "string",
+        "enum": [
+          "none",
+          "provisional_confident",
+          "ambiguous_repeat"
+        ]
+      },
+      "transactions": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "index": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "imported_id": {
+              "type": "string"
+            },
+            "transaction_created": {
+              "type": "boolean",
+              "const": false
+            },
+            "duplicate_found": {
+              "type": "boolean",
+              "const": false
+            },
+            "requires_review": {
+              "type": "boolean"
+            },
+            "review_reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "review_classification": {
+              "type": "string",
+              "enum": [
+                "none",
+                "provisional_confident",
+                "ambiguous_repeat"
+              ]
+            },
+            "cleared": {
+              "type": "boolean",
+              "const": false
+            },
+            "transaction_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "date": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "merchant": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "amount_cents": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "account": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "category": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "bank_reference": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "idempotency_source": {
+              "type": "string",
+              "enum": [
+                "bank_reference",
+                "gmail_fallback"
+              ]
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "index",
+            "imported_id",
+            "transaction_created",
+            "duplicate_found",
+            "requires_review",
+            "review_reason",
+            "review_classification",
+            "cleared",
+            "transaction_id",
+            "date",
+            "merchant",
+            "amount_cents",
+            "account",
+            "category",
+            "bank_reference",
+            "idempotency_source",
+            "message"
+          ]
+        }
+      },
+      "message": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "id",
+      "threadId",
+      "transaction_created",
+      "duplicate_found",
+      "requires_review",
+      "review_reason",
+      "review_token",
+      "review_classification",
+      "transactions",
+      "message"
+    ]
+  },
+  "queries": [
+    "in:inbox -label:activebudget/queued -label:activebudget/processing -label:activebudget/processed -label:activebudget/review from:alerts@notify.wellsfargo.com (subject:purchase OR subject:\"Your account update is here\" OR subject:\"You just got paid\" OR subject:\"You sent money with Zelle\" OR subject:\"You received money with Zelle\" OR subject:\"We've got your mobile deposit\") -subject:\"Reminder:\" -subject:\"coming up\"",
+    "in:inbox -label:activebudget/queued -label:activebudget/processing -label:activebudget/processed -label:activebudget/review from:(alerts@info6.citi.com) {transaction credit credited}",
+    "in:inbox -label:activebudget/queued -label:activebudget/processing -label:activebudget/processed -label:activebudget/review from:(no.reply.alerts@chase.com) transaction alert",
+    "in:inbox -label:activebudget/queued -label:activebudget/processing -label:activebudget/processed -label:activebudget/review from:capitalone@notification.capitalone.com subject:\"A new transaction was charged to your account\""
+  ],
+  "queued": "in:inbox -label:activebudget/processing -label:activebudget/processed -label:activebudget/review"
+}

@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+.coverage
+.pytest_cache/
+.ruff_cache/
+*.sqlite*
+.env*
+*.jsonl
+*.csv
+*.pem
+*.key
+*client_secret*.json
+*credentials*.json
+*token*.json
+*secret*.yaml

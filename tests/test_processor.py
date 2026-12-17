@@ -1,0 +1,593 @@
+import base64
+import html
+import json
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from email.message import EmailMessage
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from budget import rules
+from budget.clients import Clients, decode
+from budget.log import Formatter
+from budget.service import Service
+from budget.store import Store, sign
+from budget.web import create, normalize
+
+MAIL = {
+    "id": "abc",
+    "threadId": "source",
+    "date": "2026-09-14T20:15:00-07:00",
+    "subject": "purchase",
+}
+REFS = {
+    "accounts": [{"id": "a", "name": "checking"}],
+    "categories": [{"id": "c"}],
+    "payees": [],
+}
+TX = {
+    "index": 1,
+    "account": "a",
+    "category": "c",
+    "merchant": "Some Shop",
+    "amount_cents": -2599,
+    "bank_reference": None,
+    "imported_id": "gmail:abc:txn:1",
+    "date": "2026-09-14",
+    "requires_review": False,
+    "review_reason": None,
+    "review_classification": "none",
+    "message": "alert",
+}
+KEY = b"x" * 32
+
+
+class Fake:
+    env = {"REVIEW_TO": "user@example.org", "PUBLIC_URL": "https://review.example.org"}
+
+    def __init__(self, live, rows):
+        self.live = live
+        self.rows = rows
+        self.sent = []
+        self.writes = []
+        self.existing = []
+        self.posts = []
+
+    def search(self, q):
+        return [] if "in:sent" in q else ["abc"]
+
+    def modify(self, *args, **kw):
+        self.writes.append(args)
+
+    def trash_thread(self, tid):
+        self.writes.append(tid)
+
+    def references(self):
+        return REFS
+
+    def read(self, mid):
+        return MAIL
+
+    def extract(self, mail, refs):
+        return {"transactions": self.rows}
+
+    def lookup(self, *args):
+        return self.existing
+
+    def send_review(self, msg):
+        self.sent.append(msg)
+        return {"id": "notice", "threadId": "reviews"}
+
+    def actual(self, path, method="GET", json=None):
+        if method == "GET":
+            return REFS["accounts"]
+        self.writes.append(method)
+        if method == "PATCH":
+            return
+        self.posts.append(json)
+        for t in json["transactions"]:
+            self.existing.append(dict(t, id="saved"))
+        return {"added": ["saved"]}
+
+
+def build(tmp_path, live=False, rows=None):
+    api = Fake(live, rows or [TX])
+    s = Service(Store(tmp_path / "test.db"), api, KEY)
+    s.discover()
+    s.ingest()
+    return s
+
+
+def decision(s, which=0):
+    link = html.unescape(
+        re.findall('href="([^"]+)"', s.api.sent[-1].get_content())[which]
+    )
+    client = TestClient(create(s))
+    r = client.get(link)
+    assert "submit()" in r.text and r.headers["cache-control"] == "no-store"
+    assert s.sql("select state from item where idx=1")[0]["state"] == "pending"
+    data = {k: v[0] for k, v in parse_qs(urlsplit(link).query).items()}
+    path = "/webhook/activebudget-review-decision"
+    assert client.post(path, data=data).status_code == 200
+    assert client.post(path, data=data).status_code == 409
+    s.process()
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("choice", [0, 1])
+def test_one_click(tmp_path, live, choice):
+    s = build(tmp_path, live, [dict(TX, requires_review=True)])
+    assert len(s.api.sent) == 1
+    assert ("DRY RUN" in s.api.sent[0]["subject"]) != live
+    s.notify()
+    assert len(s.api.sent) == 1
+    s.sql("update notice set sent=sent-7201")
+    s.notify()
+    assert len(s.api.sent) == 2 and "Reminder:" in s.api.sent[-1]["subject"]
+    decision(s, choice)
+    s.process()
+    s.notify()
+    assert len(s.api.sent) == 2
+    item = s.sql("select * from item")[0]
+    assert item["decision"] == ("ignored" if choice else "approved")
+    assert item["state"] == ("done" if live else item["decision"])
+    if live:
+        assert len(s.api.posts) == int(not choice)
+        assert s.api.writes[-2:] == ["source", "reviews"]
+    else:
+        assert not s.api.writes
+        assert s.sql("select verdict from prediction") == [{"verdict": "review"}]
+
+
+def test_normal(tmp_path):
+    s = build(tmp_path, True)
+    s.ingest()
+    assert len(s.api.posts) == 1 and not s.api.sent
+    assert (
+        s.api.posts[0]["transactions"][0]["notes"]
+        == "Gmail message ID: abc; Gmail thread ID: source; transaction index: 1"
+    )
+    assert s.api.writes[-1] == "source"
+
+
+def test_mixed(tmp_path):
+    s = build(
+        tmp_path,
+        True,
+        [TX, dict(TX, index=2, imported_id="gmail:abc:txn:2", requires_review=True)],
+    )
+    assert len(s.api.sent) == len(s.api.posts) == 1
+    assert "source" not in s.api.writes
+    assert [x["state"] for x in s.sql("select state from item order by idx")] == [
+        "done",
+        "pending",
+    ]
+
+
+def test_retry_verification(tmp_path, monkeypatch):
+    monkeypatch.setattr(Fake, "lookup", lambda self, *a: [])
+    s = build(tmp_path, True)
+    assert len(s.api.posts) == 3 and len(s.api.sent) == 1
+    assert "source" not in s.api.writes
+    decision(s)
+    assert s.sql("select state from item")[0]["state"] == "approved"
+    assert "source" not in s.api.writes
+
+
+def test_concurrent(tmp_path):
+    s = build(tmp_path, False, [dict(TX, requires_review=True)])
+    nonce = s.sql("select nonce from notice")[0]["nonce"]
+    assert not s.store.decide(
+        KEY, sign(KEY, nonce, "approved").replace("approved", "ignored")
+    )
+    with ThreadPoolExecutor(4) as pool:
+        assert (
+            sum(
+                pool.map(
+                    lambda action: s.store.decide(KEY, sign(KEY, nonce, action)),
+                    ["approved", "ignored"] * 4,
+                )
+            )
+            == 1
+        )
+
+
+@pytest.mark.parametrize("word", ["ignored", "deny", "denied", "discard", "discarded"])
+def test_alias(word):
+    assert normalize(word) == "ignored"
+
+
+def test_dry_boundaries(tmp_path):
+    s = build(tmp_path)
+    assert s.sql("select verdict from prediction") == [{"verdict": "import"}]
+    s.api.existing = [{"notes": "Auto clear on: 2025-12-01", "id": "one"}]
+    s.clear()
+    assert not s.api.writes and not s.api.sent
+    a = Clients({"BUDGET_ID": "a"}, None)
+    for verb in ["POST", "PATCH", "DELETE"]:
+        with pytest.raises(PermissionError):
+            a.actual("/", verb)
+        with pytest.raises(PermissionError):
+            a.gmail("threads/1/modify", verb)
+
+
+def test_gmail_404():
+    def handle(req):
+        if "oauth2" in req.url.host:
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 3600}
+            )
+        return httpx.Response(404)
+
+    env = dict.fromkeys(
+        ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN", "BUDGET_ID"), "abc"
+    )
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        a = Clients(dict(env, MODE="live"), client)
+        a.labels = {"activebudget/processed": "p"}
+        a.modify("abc", ["processed"], cleanup=True)
+        a.trash_thread("abc")
+        with pytest.raises(httpx.HTTPStatusError):
+            a.read("abc")
+
+
+def test_email():
+    msg = EmailMessage()
+    msg["Date"] = "Tue, 15 Sep 2026 03:15:00 +0000"
+    msg.set_content("plain")
+    msg.add_alternative("<p>test</p>", subtype="html")
+    mail = decode(dict(MAIL, raw=base64.urlsafe_b64encode(msg.as_bytes()).decode()))
+    assert (
+        mail["date"] == MAIL["date"]
+        and "test" in mail["html"]
+        and "plain" in mail["text"]
+    )
+
+
+def prepare(text, **kwargs):
+    return rules.prepare(
+        dict(MAIL, subject=text), {"transactions": [dict(TX, **kwargs)]}, REFS
+    )[0]
+
+
+def test_policies():
+    assert (
+        prepare("purchase", amount_cents=-1000, requires_review=True)["state"]
+        == "pending"
+    )
+    assert prepare("posted card", amount_cents=-1000)["state"] == "ready"
+    assert (
+        prepare("scheduled payment", merchant="Chase CC Payment")["state"] == "skipped"
+    )
+    assert (
+        prepare("mobile deposit credit date: 09/16/2026", amount_cents=100)[
+            "auto_clear_on"
+        ]
+        == "2026-09-16"
+    )
+    assert prepare("purchase", account="bad")["state"] == "pending"
+    assert prepare("purchase", category="hidden")["category"] is None
+    assert prepare("purchase", date="2026-02-31")["state"] == "pending"
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "cleared",
+        "reconciled",
+        "is_child",
+        "is_parent",
+        "parent_id",
+        "tombstone",
+        "error",
+    ],
+)
+def test_exclusions(flag):
+    x = {"notes": "Auto clear on: 2026-11-25"}
+    assert rules.due(x, "2026-11-25") and not rules.due(x, "2026-11-24")
+    assert not rules.due({**x, flag: True}, "2026-11-25")
+
+
+def test_match():
+    x = {
+        "amount": -2599,
+        "date": TX["date"],
+        "id": "one",
+        "imported_payee": "Some Shop",
+    }
+
+    def run(rows, approved=False):
+        return rules.match(TX, "abc", rows, REFS, approved)[0]
+
+    assert run([x]) == "review" and run([x], True) == "import"
+    for extra in [
+        {"notes": "Gmail message ID: abc; transaction index: 1"},
+        {"imported_id": "bank:a:2026-09-14:-2599:AA"},
+        {"imported_id": TX["imported_id"]},
+    ]:
+        assert run([x | extra]) == "matched"
+        assert run([x | extra] * 2) == "review"
+    assert (
+        run([dict(x, notes="Gmail message ID: abc; transaction index: 11")]) == "import"
+    )
+    assert (
+        rules.match(
+            dict(TX, imported_id="bank:a:2026-09-13:-2599:A-B"),
+            "abc",
+            [dict(x, imported_id="bank:a:2026-09-14:-2599:AB")],
+            REFS,
+            False,
+        )[0]
+        == "matched"
+    )
+
+
+def test_feedback():
+    historical = [dict(imported_payee="Some Shop", amount=-2550)] * 3
+    assert "likely_approve (high)" in rules.recommend(TX, historical, ["approved"] * 3)
+    assert "likely_deny (high)" in rules.recommend(TX, [], ["ignored"] * 3)
+    assert "likely_approve (medium)" in rules.recommend(
+        TX, historical, ["approved"] * 4 + ["ignored"]
+    )
+    assert "keep_in_review" in rules.recommend(TX, [], [])
+
+
+def test_json_log():
+    record = logging.LogRecord("lib", 40, "", 1, "sensitive URL", (), None)
+    assert json.loads(Formatter().format(record))["level"] == "ERROR"
+    assert "sensitive" not in Formatter().format(record)
+
+
+def test_partial_retry(tmp_path, monkeypatch):
+    original = Fake.actual
+
+    def partial(self, path, method="GET", json=None):
+        result = original(self, path, method, json)
+        if len(self.posts) == 1:
+            self.existing.pop()
+        return result
+
+    monkeypatch.setattr(Fake, "actual", partial)
+    s = build(tmp_path, True, [TX, dict(TX, index=2, imported_id="gmail:abc:txn:2")])
+    assert [len(p["transactions"]) for p in s.api.posts] == [2, 1]
+    assert s.api.posts[1]["transactions"][0]["imported_id"].endswith(":2")
+    assert all(r["state"] == "done" for r in s.sql("select state from item"))
+    assert not s.api.sent
+
+
+def test_missing_approved_source(tmp_path, monkeypatch):
+    s = build(tmp_path, True, [dict(TX, requires_review=True)])
+
+    def missing(mid):
+        raise ValueError("gone")
+
+    monkeypatch.setattr(s.api, "read", missing)
+    decision(s)
+    assert not s.api.posts and "source" not in s.api.writes
+    assert s.sql("select state from item")[0]["state"] == "approved"
+
+
+def test_requeue(tmp_path, monkeypatch):
+    def bad(*args):
+        raise ValueError("invalid AI output")
+
+    monkeypatch.setattr(Fake, "extract", bad)
+    s = build(tmp_path, True)
+    assert s.api.writes[-1] == ("abc", ["queued"], ["processing"])
+    assert s.sql("select state from mail")[0]["state"] == "queued"
+    assert not s.api.sent and not s.api.posts
+
+
+def test_restart_after_lost_response(tmp_path, monkeypatch):
+    original = Fake.actual
+
+    def interrupted(self, *args, **kw):
+        original(self, *args, **kw)
+        raise httpx.ReadTimeout("timeout")
+
+    monkeypatch.setattr(Fake, "actual", interrupted)
+    s = build(tmp_path, True)
+    restarted = Service(Store(tmp_path / "test.db"), s.api, KEY)
+    restarted.ingest()
+    assert len(s.api.posts) == 1 and not s.api.sent
+    assert s.sql("select state from item")[0]["state"] == "done"
+
+
+def test_deposit_date():
+    tx = dict(
+        TX,
+        amount_cents=4500,
+        date="2026-09-12",
+        idempotency_source="bank_reference",
+        bank_reference="AA",
+    )
+    output = dict(
+        transactions=[tx],
+        requires_review=True,
+        review_classification="provisional_confident",
+    )
+
+    def date_rule(text):
+        return rules.prepare(dict(MAIL, text=text), output, REFS)[0]
+
+    assert (
+        date_rule("Direct deposit available now")["imported_id"]
+        == "bank:a:2026-09-14:4500:AA"
+    )
+    for suffix in ["conditional", "deposit date: 09/12/2026", "may change"]:
+        assert (
+            date_rule("Direct deposit available now " + suffix)["date"] == "2026-09-12"
+        )
+
+
+def test_live_clear(tmp_path):
+    s = build(tmp_path, True)
+    s.api.existing = [
+        {"id": "one", "notes": "Auto clear on: 2000-01-01"},
+        {"id": "two", "notes": "Auto clear on: 2000-01-01", "reconciled": True},
+    ]
+    s.clear()
+    assert s.api.writes.count("PATCH") == 1 and not s.api.sent
+
+
+def test_http_contract():
+    calls = []
+    full = dict(
+        TX,
+        transaction_created=False,
+        duplicate_found=False,
+        cleared=False,
+        transaction_id=None,
+        idempotency_source="gmail_fallback",
+    )
+    answer = dict(
+        id="abc",
+        threadId="source",
+        transactions=[full],
+        transaction_created=False,
+        duplicate_found=False,
+        requires_review=False,
+        review_reason=None,
+        review_token=None,
+        review_classification="none",
+        message="alert",
+    )
+
+    def handle(req):
+        calls.append(req.url.path)
+        if "oauth2" in req.url.host:
+            return httpx.Response(
+                200, json={"access_token": "token", "expires_in": 3600}
+            )
+        if req.url.path.endswith("/messages"):
+            if "pageToken" in req.url.params:
+                return httpx.Response(200, json={"messages": [{"id": "second"}]})
+            return httpx.Response(
+                200, json={"messages": [{"id": "first"}], "nextPageToken": "next"}
+            )
+        if req.url.path.endswith("/completions"):
+            prompt = json.loads(req.content)["messages"][1]["content"]
+            assert "Notification ID: n" in prompt and "<p>html</p>" in prompt
+            content = "{}" if calls.count(req.url.path) == 1 else json.dumps(answer)
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": content}}]}
+            )
+        if req.url.path.endswith("send"):
+            return httpx.Response(200, json={"id": "notice", "threadId": "thread"})
+        assert req.headers["X-API-KEY"] == "abc"
+        return httpx.Response(
+            200, json={"data": [{"id": "c"}, {"id": "h", "hidden": True}]}
+        )
+
+    env = dict.fromkeys(
+        (
+            "CLIENT_ID",
+            "CLIENT_SECRET",
+            "REFRESH_TOKEN",
+            "BUDGET_ID",
+            "ACTUAL_KEY",
+            "LITELLM_KEY",
+        ),
+        "abc",
+    )
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        a = Clients(dict(env, LITELLM_URL="https://ai.example.org/v1"), client)
+        assert list(a.search("queued")) == ["first", "second"]
+        assert a.references()["categories"] == [{"id": "c"}]
+        assert a.lookup("a", "2026-01-01", "2026-02-01")[0]["id"] == "c"
+        assert (
+            a.extract(
+                dict(MAIL, headers={"notification-id": "n"}, html="<p>html</p>"), REFS
+            )
+            == answer
+        )
+        assert a.send_review(EmailMessage())["id"] == "notice"
+        assert calls.count("/token") == 1
+
+
+def test_app(tmp_path, monkeypatch):
+    from budget.main import BackgroundScheduler, make_app
+
+    env = dict.fromkeys(
+        (
+            "CLIENT_ID",
+            "CLIENT_SECRET",
+            "REFRESH_TOKEN",
+            "BUDGET_ID",
+            "ACTUAL_KEY",
+            "LITELLM_KEY",
+            "REVIEW_TO",
+        ),
+        "x",
+    )
+    env.update(
+        SIGNING_KEY="z" * 32,
+        PUBLIC_URL="https://example.org",
+        LITELLM_URL="https://ai.example.org/v1",
+        DATA_DIR=str(tmp_path),
+    )
+    for bad in [
+        dict(MODE="typo"),
+        dict(SIGNING_KEY="weak"),
+        dict(PUBLIC_URL="http://example.org"),
+        dict(CLIENT_ID=""),
+    ]:
+        with pytest.raises(ValueError):
+            make_app(dict(env, **bad))
+    jobs = []
+    monkeypatch.setattr(
+        BackgroundScheduler, "start", lambda self: jobs.extend(self.get_jobs())
+    )
+    monkeypatch.setattr(BackgroundScheduler, "shutdown", lambda *a, **kw: None)
+    with TestClient(make_app(env)) as c:
+        assert c.get("/docs").status_code == 404
+        assert c.get("/webhook/activebudget-review-confirm").status_code == 400
+        assert (
+            c.get(
+                "/webhook/activebudget-review-confirm",
+                headers={"User-Agent": "preview"},
+            ).status_code
+            == 403
+        )
+        assert (
+            c.post(
+                "/webhook/activebudget-review-decision", content=b"a" * 2100
+            ).status_code
+            == 400
+        )
+        assert (tmp_path / "dry-run.sqlite").exists() and not (
+            tmp_path / "live.sqlite"
+        ).exists()
+    assert {job.id for job in jobs} == {
+        "discover",
+        "ingest",
+        "process",
+        "notify",
+        "clear",
+    }
+    assert all(str(job.trigger.timezone) == "America/Phoenix" for job in jobs)
+
+
+def test_comparison(tmp_path):
+    from tools.compare import FIELDS, compare
+
+    s = build(tmp_path)
+    t = json.loads(s.sql("select payload from item")[0]["payload"])
+    base = {k: t.get(k) for k in FIELDS} | {
+        "mid": "abc",
+        "index": 1,
+        "verdict": "import",
+    }
+
+    def run(*rows):
+        return compare(s.store.path, rows)["outcomes"]
+
+    assert run(base) == {"matched": 1}
+    assert run(dict(base, account="b")) == {"different": 1}
+    assert run(dict(base, mid="other")) == {"n8n_only": 1, "python_only": 1}
+    assert run(base, base) == {"ambiguous_baseline": 1}
+    assert run({"mid": "abc", "index": 1}) == {"insufficient_evidence": 1}

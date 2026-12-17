@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: actual-budget-processor
+  template:
+    metadata:
+      labels:
+        app: actual-budget-processor
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 210
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: processor
+          image: actual-budget-processor:0.1.0
+          envFrom:
+            - secretRef:
+                name: actual-budget-processor
+          env:
+            - name: MODE
+              value: dry-run
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: actual-budget-processor
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  selector:
+    app: actual-budget-processor
+  ports:
+    - port: 80
+      targetPort: http

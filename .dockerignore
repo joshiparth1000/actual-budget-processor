@@ -1,0 +1,7 @@
+*
+!budget/
+!budget/*.py
+!budget/contract.json
+!uv.lock
+!pyproject.toml
+**/__pycache__
