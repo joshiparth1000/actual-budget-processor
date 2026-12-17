@@ -1,0 +1,125 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: actual-budget-processor
+  template:
+    metadata:
+      labels:
+        app: actual-budget-processor
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 210
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: dependencies
+          image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          command: ["python", "-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", "--only-binary=:all:", "--require-hashes", "--target=/deps", "-r", "/app/budget/requirements.txt"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+            - name: code
+              mountPath: /app/budget
+      containers:
+        - name: processor
+          image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+          workingDir: /app
+          command: ["python","-m","budget.main"]
+          envFrom:
+            - secretRef:
+                name: actual-budget-processor
+          env:
+            - name: PYTHONPATH
+              value: /deps
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: ACTUAL_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: actualbudget-api-secrets
+                  key: password
+            - name: LITELLM_URL
+              value: http://litellm.litellm.svc.cluster.local:4000/v1
+            - name: PUBLIC_URL
+              value: https://budget.pajos.us
+            - name: SCHEDULER_ENABLED
+              value: "false"
+            - name: MODE
+              value: dry-run
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+              readOnly: true
+            - name: code
+              mountPath: /app/budget
+              readOnly: true
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: deps
+          emptyDir: {}
+        - name: code
+          configMap:
+            name: actual-budget-processor-code
+        - name: data
+          persistentVolumeClaim:
+            claimName: actual-budget-processor
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  selector:
+    app: actual-budget-processor
+  ports:
+    - port: 80
+      targetPort: http
+

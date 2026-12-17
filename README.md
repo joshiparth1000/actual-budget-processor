@@ -4,11 +4,11 @@ Port of the active **ActualBudget Import Transaction** n8n workflow. [PARITY.md]
 
 ## Runtime
 
-Use one Python process, one replica and a persistent writable /data volume. The included Deployment uses Recreate, a ClusterIP Service, a PVC and the existing automation namespace. Set the image to an accessible registry reference before applying it. The generic deployment.yaml omits secrets and public ingress. The cluster-specific dry-run.yaml uses a ConfigMap containing the budget package and hash-locked requirements.txt, plus a pinned Python base image with an init container. Regenerate it with python stage.py. The companion review-ingress.yaml routes only the two exact webhook paths on the existing budget host. The selected origin is shared with Actual, separate from n8n. No dashboard or transaction-completion messages are included.
+Use one Python process, one replica and a persistent writable /data volume. The included Deployment uses Recreate, a ClusterIP Service, a PVC and the existing automation namespace. The deployment manifest pins a tested GHCR build and keeps scheduling disabled until Gmail is configured. GitHub Actions tests pull requests and publishes application changes on main as latest and sha-<commit>. Rollouts are explicit. Verify anonymous access before applying deployment.yaml. The image contains the Python source, prompt and bank filters. Keep personal configuration, OAuth tokens and financial records outside the build context. The companion review-ingress.yaml routes the two exact paths on the existing budget host. No dashboard or transaction-completion messages are included.
 
 | Setting | Meaning |
 |---|---|
-| SCHEDULER_ENABLED | Explicitly false in dry-run.yaml while staging. Enabling starts the five scheduled jobs and requires full credentials. |
+| SCHEDULER_ENABLED | Explicitly false in deployment.yaml while staging. Enabling starts the five scheduled jobs and requires full credentials. |
 | MODE | Defaults to dry-run. Only live enables Gmail label and thread modifications and Actual writes. Each mode opens a separate SQLite file. |
 | CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN | Gmail OAuth offline credentials for the source mailbox. Dry run needs read and send access. Live requires gmail.modify. Gmail must have the four existing activebudget labels. |
 | ACTUAL_URL, BUDGET_ID | API root including /v1 (default http://actualbudget-api:5007/v1) and budget sync ID |
