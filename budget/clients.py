@@ -13,6 +13,7 @@ from urllib.parse import quote
 import httpx
 import jsonschema
 
+from .log import elapsed, log
 from .rules import ZONE
 
 CONTRACT = json.loads(Path(__file__).with_name("contract.json").read_text())
@@ -67,21 +68,68 @@ class Clients:
         )
 
     def request(self, method, url, **kw):
+        operation = (
+            "gmail."
+            + (
+                "search"
+                if url == GMAIL + "messages"
+                else "send"
+                if url.endswith("/send")
+                else "thread_modify"
+                if "/threads/" in url
+                else "modify"
+                if url.endswith("/modify")
+                else "labels"
+                if url.endswith("/labels")
+                else "read"
+            )
+            if url.startswith(GMAIL)
+            else "oauth.refresh"
+            if url.startswith("https://oauth2.googleapis.com/")
+            else "model.extract"
+            if url.endswith("/chat/completions")
+            else "actual.clear"
+            if method == "PATCH"
+            else "actual." + url.rsplit("/", 1)[-1]
+        )
         for attempt in range(3):
+            start = time.monotonic()
+            fields = dict(operation=operation, attempt=attempt + 1)
             try:
                 r = self.http.request(method, url, **kw)
                 r.raise_for_status()
-                return r.json() if r.content else {}
+                result = r.json() if r.content else {}
+                log(
+                    "request_finished",
+                    **fields,
+                    duration_ms=elapsed(start),
+                    status=r.status_code,
+                )
+                return result
             except httpx.HTTPStatusError as e:
+                log(
+                    "request_failed",
+                    **fields,
+                    duration_ms=elapsed(start),
+                    status=e.response.status_code,
+                    error=type(e).__name__,
+                )
                 if (
                     method != "GET"
                     or e.response.status_code not in (429, 500, 502, 503, 504)
                     or attempt == 2
                 ):
                     raise
-            except httpx.TransportError:
+            except httpx.TransportError as e:
+                log(
+                    "request_failed",
+                    **fields,
+                    duration_ms=elapsed(start),
+                    error=type(e).__name__,
+                )
                 if method != "GET" or attempt == 2:
                     raise
+            log("request_retry", **fields, delay_seconds=2**attempt)
             time.sleep(2**attempt)
 
     def gmail(self, path, method="GET", **kw):
@@ -253,6 +301,9 @@ Email body:
             "response_format": {"type": "json_object"},
         }
         for attempt in range(2):
+            start = time.monotonic()
+            fields = dict(model=payload["model"], model_attempt=attempt + 1)
+            log("model_started", **fields, timeout_seconds=180)
             try:
                 answer = self.request(
                     "POST",
@@ -261,10 +312,23 @@ Email body:
                     json=payload,
                     timeout=180,
                 )
-                output = json.loads(answer["choices"][0]["message"]["content"])
+                usage = answer.get("usage") or {}
+                choice = answer["choices"][0]
+                fields.update(
+                    finish_reason=choice.get("finish_reason"),
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
+                )
+                output = json.loads(choice["message"]["content"])
                 jsonschema.validate(output, CONTRACT["schema"])
                 if not output["transactions"]:
                     raise ValueError("empty extraction")
+                log(
+                    "model_validated",
+                    **fields,
+                    duration_ms=elapsed(start),
+                    transactions=len(output["transactions"]),
+                )
                 return output
             except (
                 ValueError,
@@ -272,6 +336,18 @@ Email body:
                 IndexError,
                 httpx.HTTPError,
                 jsonschema.ValidationError,
-            ):
+                TypeError,
+            ) as exc:
+                if isinstance(exc, jsonschema.ValidationError):
+                    fields["schema_path"] = "/".join(map(str, exc.absolute_schema_path))
+                if isinstance(exc, json.JSONDecodeError):
+                    fields["invalid_json_at"] = exc.pos
+                log(
+                    "model_failed",
+                    **fields,
+                    error=type(exc).__name__,
+                    duration_ms=elapsed(start),
+                    retry=attempt == 0,
+                )
                 if attempt:
                     raise

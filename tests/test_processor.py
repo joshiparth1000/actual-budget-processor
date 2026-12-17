@@ -591,3 +591,89 @@ def test_comparison(tmp_path):
     assert run(dict(base, mid="other")) == {"n8n_only": 1, "python_only": 1}
     assert run(base, base) == {"ambiguous_baseline": 1}
     assert run({"mid": "abc", "index": 1}) == {"insufficient_evidence": 1}
+
+
+def test_persistent_trace(tmp_path, caplog):
+    from budget.log import TraceHandler, job
+    from budget.trace import timeline
+
+    store = Store(tmp_path / "test.db")
+    logger = logging.getLogger("processor")
+    caplog.set_level(logging.INFO, logger="processor")
+    sink = TraceHandler(store)
+    sink.setFormatter(Formatter())
+    logger.addHandler(sink)
+    try:
+        with job("ingest", "dry-run"):
+            s = build(
+                tmp_path,
+                rows=[
+                    TX,
+                    dict(
+                        TX,
+                        index=2,
+                        merchant="Private Cafe",
+                        amount_cents=-215,
+                        imported_id="gmail:abc:txn:2",
+                    ),
+                ],
+            )
+    finally:
+        logger.removeHandler(sink)
+    lines = list(timeline(store.path, merchant="cafe", cents=-215, date=TX["date"]))
+    assert lines[0]["item"] == 2
+    assert {
+        "candidate",
+        "duplicate_check",
+        "routing",
+        "prediction",
+        "state_changed",
+        "message_fetched",
+    } <= {x["event"] for x in lines}
+    assert all(x.get("item", 2) == 2 for x in lines)
+    assert len({x["run_id"] for x in lines[1:]}) == 1
+    assert "Private Cafe" not in str(lines[1:])
+    assert "gmail:abc" not in str(lines[1:])
+    assert list(timeline(store.path, item=1))[0]["merchant"] == TX["merchant"]
+    s.sql("delete from trace")
+    assert list(timeline(store.path, item=1))[-1]["event"] == "no_detailed_trace"
+
+
+def test_ai_diagnostics(caplog, monkeypatch):
+    from budget.log import job
+
+    caplog.set_level(logging.INFO, logger="processor")
+    api = Clients(
+        dict(
+            BUDGET_ID="test",
+            LITELLM_URL="https://invalid.example",
+            LITELLM_KEY="private-token",
+        ),
+        None,
+    )
+
+    def answer(*a, **kw):
+        return {
+            "choices": [
+                {"message": {"content": "private response"}, "finish_reason": "stop"}
+            ],
+            "usage": {"prompt_tokens": 123, "completion_tokens": 4},
+        }
+
+    monkeypatch.setattr(api, "request", answer)
+    with job("ingest", "dry-run"), pytest.raises(json.JSONDecodeError):
+        api.extract(MAIL, REFS)
+    records = [r for r in caplog.records if getattr(r, "event", "") == "model_failed"]
+    assert [r.fields["retry"] for r in records] == [True, False]
+    assert all(r.fields["prompt_tokens"] == 123 for r in records)
+    assert all("private" not in Formatter().format(r) for r in records)
+
+
+def test_recovered_failure_visible(caplog):
+    from budget.log import job, log
+
+    caplog.set_level(logging.INFO, logger="processor")
+    with job("ingest", "dry-run"):
+        log("ingest_failure", error="ReadTimeout")
+    assert caplog.records[-1].fields["outcome"] == "with_errors"
+    assert caplog.records[-1].fields["errors"] == 1

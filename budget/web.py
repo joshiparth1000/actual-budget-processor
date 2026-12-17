@@ -7,8 +7,6 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
-from .log import log
-
 
 def normalize(value):
     value = value.lower()
@@ -78,7 +76,7 @@ def create(service, lifespan=None):
             or not await run_in_threadpool(service.store.decide, service.key, token)
         ):
             return HTMLResponse("Invalid or already recorded decision", 409)
-        log("decision_recorded", decision=action, live=service.live)
+
         result = "approved" if action == "approved" else "denied"
         message = (
             "The scheduled processor will apply the decision and clean up the bank alert and review email."

@@ -5,9 +5,13 @@ import sqlite3
 import time
 from contextlib import closing
 
+from .log import identity, log
 from .rules import norm
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS trace(stamp REAL,mail_ref TEXT,item INTEGER,entry TEXT);
+CREATE INDEX IF NOT EXISTS trace_mail ON trace(mail_ref,stamp);
+CREATE INDEX IF NOT EXISTS trace_time ON trace(stamp);
 CREATE TABLE IF NOT EXISTS mail(mid TEXT PRIMARY KEY, thread TEXT, created REAL DEFAULT (unixepoch()), state TEXT NOT NULL DEFAULT 'queued', error TEXT);
 CREATE TABLE IF NOT EXISTS item(
  id INTEGER PRIMARY KEY, mid TEXT NOT NULL REFERENCES mail(mid), idx INTEGER NOT NULL,
@@ -81,6 +85,8 @@ class Store:
                 (row["id"], time.time(), state, detail),
             )
 
+        log("state_changed", **identity(row), previous=row["state"], state=state)
+
     def notice(self, item):
         now = time.time()
         with closing(self.connect()) as db, db:
@@ -114,13 +120,14 @@ class Store:
             return False
         now = time.time()
         with closing(self.connect()) as db, db:
-            return bool(
-                db.execute(
-                    """update item set state=?,decision=?,decided=? where state='pending' and id=(
-   select item from notice n where nonce=?)""",
-                    (action, action, now, nonce),
-                ).rowcount
-            )
+            row = db.execute(
+                """update item set state=?,decision=?,decided=? where state='pending' and id=(
+   select item from notice n where nonce=?) returning id,mid,idx""",
+                (action, action, now, nonce),
+            ).fetchone()
+        if row:
+            log("decision_recorded", decision=action, **identity(row))
+        return bool(row)
 
 
 def sign(key, nonce, action):

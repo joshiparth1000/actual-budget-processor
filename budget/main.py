@@ -1,3 +1,4 @@
+import logging
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,7 +10,7 @@ from apscheduler.executors.pool import ThreadPoolExecutor
 from apscheduler.schedulers.background import BackgroundScheduler
 
 from .clients import Clients
-from .log import configure, log
+from .log import Formatter, TraceHandler, configure, job, log
 from .rules import ZONE
 from .service import Service, error_name
 from .store import Store
@@ -58,13 +59,8 @@ def make_app(env):
     )
 
     def execute(task):
-        log("job_started", job=task.__name__, mode=mode)
-        try:
+        with job(task.__name__, mode):
             task()
-        except Exception as e:
-            log("job_failed", job=task.__name__, error=error_name(e))
-        else:
-            log("job_finished", job=task.__name__, mode=mode)
 
     for fn, minute, hour in [
         (service.discover, "0,15,30,45", "*"),
@@ -87,6 +83,10 @@ def make_app(env):
 
     @asynccontextmanager
     async def lifespan(app):
+        sink = TraceHandler(store)
+        sink.setFormatter(Formatter())
+        logger = logging.getLogger("processor")
+        logger.addHandler(sink)
         if enabled:
             scheduler.start()
         log("started", mode=mode, scheduler=enabled)
@@ -95,6 +95,8 @@ def make_app(env):
         finally:
             if enabled:
                 scheduler.shutdown(wait=True)
+            logger.removeHandler(sink)
+            sink.close()
             http.close()
 
     return create(service, lifespan)

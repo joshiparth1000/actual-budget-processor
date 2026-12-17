@@ -5,6 +5,8 @@ import re
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from .log import log, ref
+
 ZONE = ZoneInfo("America/Phoenix")
 
 
@@ -201,6 +203,17 @@ def match(t, mid, existing, refs, approved):
             or (reference and reference == bank(other))
             or (pair and same and x.get("date") == t["date"])
         ):
+            log(
+                "duplicate_candidate",
+                actual_ref=ref(x.get("id")),
+                rule="imported_id"
+                if key == other
+                else "gmail_index"
+                if source
+                else "bank_reference"
+                if reference and reference == bank(other)
+                else "same_day_cross_alert",
+            )
             hits.append(x)
         if (
             same
@@ -210,6 +223,13 @@ def match(t, mid, existing, refs, approved):
             )
         ):
             manual = True
+    log(
+        "duplicate_check",
+        deterministic_matches=len(hits),
+        manual_similarity=manual,
+        approved=approved,
+        stable_reference=bool(reference or key.startswith("bank:")),
+    )
     if len(hits) > 1:
         return "review", "Multiple deterministic matches"
     if hits:

@@ -12,7 +12,7 @@ import httpx
 
 from . import rules
 from .clients import CONTRACT, segment
-from .log import log
+from .log import context, elapsed, identity, log, ref, traced_rows
 from .store import sign
 
 
@@ -79,46 +79,103 @@ class Service:
         name = error_name(e)
         self.sql("update item set error=? where id=?", (name, row["id"]))
         self.event(row["id"], "retry needed", name)
-        log("item_failure", item=row["id"], error=name)
+        log("item_failure", **identity(row), state=row["state"], error=name)
 
     def discover(self):
-        for query in CONTRACT["queries"]:
+        for bank, query in zip(
+            ("wells_fargo", "citi", "chase", "capital_one"),
+            CONTRACT["queries"],
+            strict=True,
+        ):
             try:
-                for mid in list(self.api.search(query)):
+                found = list(self.api.search(query))
+                log("search_result", bank=bank, count=len(found))
+                for mid in found:
+                    log("discovered", mail_ref=ref(mid), bank=bank)
                     self.sql("insert or ignore into mail(mid) values(?)", (mid,))
             except Exception as e:
-                log("discovery_failure", error=error_name(e))
+                log("discovery_failure", bank=bank, error=error_name(e))
         if self.live:
             for row in self.sql("select mid from mail where state='queued'"):
                 try:
                     self.api.modify(row["mid"], ["queued"])
                 except Exception as e:
-                    log("queue_label_failure", error=error_name(e))
+                    log(
+                        "queue_label_failure",
+                        mail_ref=ref(row["mid"]),
+                        error=error_name(e),
+                    )
 
     def ingest(self):
         for mid in self.api.search(CONTRACT["queued"] + " label:activebudget/queued"):
+            log("queued_message_found", mail_ref=ref(mid))
             self.sql("insert or ignore into mail(mid) values(?)", (mid,))
         for row in self.sql(
             "select mid from mail where state='queued' order by created"
         ):
-            mid = row["mid"]
-            try:
-                if self.live:
-                    self.api.modify(mid, ["processing"])
-                mail = self.api.read(mid)
-                refs = self.api.references()
-                output = self.api.extract(mail, refs)
-                rows = rules.prepare(mail, output, refs)
-                self.store.save(mail, rows)
-            except Exception as e:
-                self.sql("update mail set error=? where mid=?", (error_name(e), mid))
-                log("ingest_failure", error=error_name(e))
-                if self.live:
-                    try:
-                        self.api.modify(mid, ["queued"], ["processing"])
-                    except Exception as retry:
-                        log("requeue_failure", error=error_name(retry))
+            with context(mail_ref=ref(row["mid"])):
+                self.ingest_mail(row["mid"])
         self.process(False)
+
+    def ingest_mail(self, mid):
+        start = time.monotonic()
+        stage = "fetch"
+        log("ingest_started")
+        try:
+            if self.live:
+                self.api.modify(mid, ["processing"])
+            mail = self.api.read(mid)
+            log(
+                "message_fetched",
+                thread_ref=ref(mail["threadId"]),
+                duration_ms=elapsed(start),
+            )
+            stage = "references"
+            refs = self.api.references()
+            log(
+                "references_loaded",
+                accounts=len(refs["accounts"]),
+                categories=len(refs["categories"]),
+                payees=len(refs["payees"]),
+            )
+            stage = "extract"
+            output = self.api.extract(mail, refs)
+            stage = "policy"
+            rows = rules.prepare(mail, output, refs)
+            stage = "save"
+            self.store.save(mail, rows)
+            log("candidates_saved", count=len(rows), duration_ms=elapsed(start))
+            for saved in self.sql(
+                "select id,idx,mid from item where mid=? order by idx", (mid,)
+            ):
+                t = rows[saved["idx"] - 1]
+                log(
+                    "candidate",
+                    **identity(saved),
+                    transaction_date=t["date"],
+                    merchant_ref=ref(t["merchant"]),
+                    account_ref=ref(t["account"]),
+                    category_ref=ref(t["category"]) if t.get("category") else None,
+                    source=t.get("idempotency_source"),
+                    classification=t.get("review_classification"),
+                    state=t["state"],
+                    import_cleared=t.get("import_cleared"),
+                    auto_clear_on=t.get("auto_clear_on"),
+                )
+        except Exception as e:
+            self.sql("update mail set error=? where mid=?", (error_name(e), mid))
+            log(
+                "ingest_failure",
+                stage=stage,
+                duration_ms=elapsed(start),
+                retry=True,
+                error=error_name(e),
+            )
+            if self.live:
+                try:
+                    self.api.modify(mid, ["queued"], ["processing"])
+                except Exception as retry:
+                    log("requeue_failure", error=error_name(retry))
 
     def predict(self, row, verdict, detail):
         self.sql(
@@ -131,7 +188,13 @@ class Service:
                 detail,
             ),
         )
-        log("prediction", item=row["id"], verdict=verdict)
+        log(
+            "prediction",
+            **identity(row),
+            verdict=verdict,
+            classification=row["t"]["review_classification"],
+            simulated=True,
+        )
 
     def process(self, decisions=True):
         if decisions and not self.live:
@@ -155,7 +218,7 @@ class Service:
     def process_mail(self, rows):
         groups = defaultdict(list)
         refs = None
-        for row in rows:
+        for row in traced_rows(rows, "routing"):
             try:
                 t = row["t"] = json.loads(row["payload"])
                 state = row["state"]
@@ -185,19 +248,41 @@ class Service:
                 if t["category"] not in {c["id"] for c in refs["categories"]}:
                     t["category"] = None
                 try:
+                    start = time.monotonic()
                     existing = self.api.lookup(
                         t["account"],
                         rules.shift(t["date"], -3),
                         rules.shift(t["date"], 3),
                     )
-                except (httpx.HTTPError, ValueError):
+                except (httpx.HTTPError, ValueError) as exc:
+                    log(
+                        "lookup_failed",
+                        error=error_name(exc),
+                        duration_ms=elapsed(start),
+                    )
                     if approved:
                         raise
                     verdict, detail = "review", "Existing transaction lookup failed"
                 else:
+                    log(
+                        "lookup_finished",
+                        rows=len(existing),
+                        since=rules.shift(t["date"], -3),
+                        until=rules.shift(t["date"], 3),
+                        duration_ms=elapsed(start),
+                    )
                     verdict, detail = rules.match(
                         t, row["mid"], existing, refs, approved
                     )
+                log(
+                    "routing",
+                    verdict=verdict,
+                    reason=detail
+                    if verdict == "review"
+                    else "existing_match"
+                    if verdict == "matched"
+                    else "no_blocking_match",
+                )
                 if not self.live:
                     self.predict(row, verdict, detail)
                 if verdict == "review":
@@ -216,7 +301,12 @@ class Service:
                 self.fail(row, e)
         for account, group in groups.items():
             try:
-                self.import_group(account, group)
+                with context(
+                    mail_ref=ref(group[0]["mid"]),
+                    stage="import",
+                    items=[r["id"] for r in group],
+                ):
+                    self.import_group(account, group)
             except Exception as e:
                 for row in group:
                     self.fail(row, e)
@@ -227,10 +317,12 @@ class Service:
             if not group:
                 return
             for r in group:
-                self.event(r["id"], "import requested", str(attempt))
+                with context(**identity(r), import_attempt=attempt):
+                    self.event(r["id"], "import requested", str(attempt))
             try:
                 result = self.api.actual(path, "POST", json=body(group)) or {}
-            except (httpx.HTTPError, ValueError):
+            except (httpx.HTTPError, ValueError) as exc:
+                log("import_response_failed", attempt=attempt, error=error_name(exc))
                 result = {}
             dates = [r["t"]["date"] for r in group]
             saved = self.api.lookup(account, min(dates), max(dates))
@@ -247,6 +339,13 @@ class Service:
                     and not x.get("tombstone")
                     and not x.get("error")
                 ]
+                log(
+                    "verification",
+                    **identity(row),
+                    matches=len(hits),
+                    attempt=attempt,
+                    retry=not hits and attempt < 3,
+                )
                 if len(hits) == 1:
                     tid = hits[0]["id"]
                     kind = (
@@ -299,7 +398,9 @@ class Service:
         )
 
     def notify(self, initial=False):
-        for row in self.sql("select * from item where state='pending'"):
+        for row in traced_rows(
+            self.sql("select * from item where state='pending'"), "review"
+        ):
             try:
                 item = row["id"]
                 reminder = bool(
@@ -394,8 +495,11 @@ class Service:
                 self.fail(row, e)
 
     def cleanup(self):
-        for row in self.sql(
-            "select i.*,m.thread from item i join mail m using(mid) where i.state='resolved'"
+        for row in traced_rows(
+            self.sql(
+                "select i.*,m.thread from item i join mail m using(mid) where i.state='resolved'"
+            ),
+            "cleanup",
         ):
             try:
                 if row["decision"] or not self.sql(
@@ -435,6 +539,10 @@ class Service:
                                 "PATCH",
                                 json={"cleared": True},
                             )
-                        log("cleared" if self.live else "would_clear")
+                        log(
+                            "cleared" if self.live else "would_clear",
+                            account_ref=ref(acc["id"]),
+                            actual_ref=ref(x["id"]),
+                        )
             except Exception as e:
-                log("clear_failure", error=error_name(e))
+                log("clear_failure", account_ref=ref(acc["id"]), error=error_name(e))

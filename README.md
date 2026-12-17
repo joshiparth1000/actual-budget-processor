@@ -46,3 +46,16 @@ The local test suite uses mock services and synthetic emails. Six historical can
 The code preserves thread-level trash in live mode, including its impact on unrelated messages grouped into the same Gmail thread. Approval processing runs on the existing quarter-hour offset. Explicit per-transaction review flags override top-level policy defaults. Historical recommendation input follows the published approved/ignored status filter, which excludes processed decisions. The new database starts empty. Existing records and pending decisions have not been migrated.
 
 Implementation differences include signed action-specific links, stricter date and index validation, retrying missing imports only, and per-item failure isolation. Multiple unresolved verification matches stop automatic completion. The AI prompt uses the exported system instructions and schema with an explicit untrusted-input instruction. Gmail MIME parsing and structured output enforcement may differ from n8n. Do not switch to live while the original writer is enabled.
+
+## Transaction troubleshooting
+
+Use the read-only lookup inside the running processor. It returns private JSON to the operator, including merchant, signed amount in cents, category, account, review reason and decision. Keep that output out of public issues. Combine filters to narrow results.
+
+    kubectl -n automation exec deploy/actual-budget-processor -- python -m budget.trace --item 42
+    kubectl -n automation exec deploy/actual-budget-processor -- python -m budget.trace --merchant "Sample Shop" --date 2026-01-01 --cents -2599
+
+Use mail_ref to find all events for one Gmail message, trace_id for a single transaction, and run_id for one job. Events before extraction belong to the whole email. Shared import attempts list the affected item IDs. Pod logs omit amounts, merchant names, full message IDs, raw prompts, model responses, review links and credentials. The saved_transaction summary comes from the persistent record. Older transactions can return no_detailed_trace. Detailed message events are pruned after 30 days on subsequent trace writes. The existing transaction and audit records have separate lifetimes.
+
+    kubectl -n automation logs deploy/actual-budget-processor --since=24h | jq -c 'select(.item == 42 or .event == "job_failed" or .outcome == "with_errors")'
+
+A job finishing with errors may still have recovered. Look for model_failed followed by model_validated, the duplicate_check counts, routing reason, verification attempts and final state_changed. Request durations and model durations overlap. Token counts are available when the upstream model reports usage.
