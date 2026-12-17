@@ -15,7 +15,7 @@ def normalize(value):
     return "approved" if value == "approved" else ""
 
 
-def create(service, lifespan=None):
+def create(service, lifespan=None, wake=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.middleware("http")
@@ -77,9 +77,11 @@ def create(service, lifespan=None):
         ):
             return HTMLResponse("Invalid or already recorded decision", 409)
 
+        if service.live and wake:
+            wake()
         result = "approved" if action == "approved" else "denied"
         message = (
-            "The scheduled processor will apply the decision and clean up the bank alert and review email."
+            "Your decision is queued for processing. The bank alert stays until all decisions are complete."
             if service.live
             else "Dry run only. No budget or inbox changes will be made."
         )

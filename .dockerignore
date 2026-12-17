@@ -5,3 +5,5 @@
 !uv.lock
 !pyproject.toml
 **/__pycache__
+!budget/integrations/
+!budget/integrations/*.py

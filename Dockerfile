@@ -5,6 +5,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN pip install --no-cache-dir uv==0.10.4 && uv sync --frozen --no-dev --no-cache --python /usr/local/bin/python && mkdir /data && chown 10001:10001 /data
 COPY budget/*.py budget/contract.json ./budget/
+COPY budget/integrations/*.py ./budget/integrations/
 USER 10001:10001
 EXPOSE 8080
 CMD ["python","-m","budget.main"]

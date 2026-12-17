@@ -12,9 +12,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from budget import rules
-from budget.clients import Clients, decode
+from budget.clients import Clients
+from budget.integrations.gmail import decode
 from budget.log import Formatter
-from budget.service import Service
+from budget.processor import Service
 from budget.store import Store, sign
 from budget.web import create, normalize
 
@@ -63,7 +64,7 @@ class Fake:
     def modify(self, *args, **kw):
         self.writes.append(args)
 
-    def trash_thread(self, tid):
+    def trash_message(self, tid):
         self.writes.append(tid)
 
     def references(self):
@@ -80,7 +81,7 @@ class Fake:
 
     def send_review(self, msg):
         self.sent.append(msg)
-        return {"id": "notice", "threadId": "reviews"}
+        return {"id": f"notice-{len(self.sent)}", "threadId": "reviews"}
 
     def actual(self, path, method="GET", json=None):
         if method == "GET":
@@ -96,9 +97,8 @@ class Fake:
 
 def build(tmp_path, live=False, rows=None):
     api = Fake(live, rows or [TX])
-    s = Service(Store(tmp_path / "test.db"), api, KEY)
-    s.discover()
-    s.ingest()
+    s = Service(Store(tmp_path / "test.db", "live" if live else "dry-run"), api, KEY)
+    s.poll()
     return s
 
 
@@ -106,15 +106,14 @@ def decision(s, which=0):
     link = html.unescape(
         re.findall('href="([^"]+)"', s.api.sent[-1].get_content())[which]
     )
-    client = TestClient(create(s))
+    client = TestClient(create(s, wake=s.process))
     r = client.get(link)
     assert "submit()" in r.text and r.headers["cache-control"] == "no-store"
-    assert s.sql("select state from item where idx=1")[0]["state"] == "pending"
+    assert s.store.run("select state from item where idx=1")[0]["state"] == "pending"
     data = {k: v[0] for k, v in parse_qs(urlsplit(link).query).items()}
     path = "/webhook/activebudget-review-decision"
     assert client.post(path, data=data).status_code == 200
     assert client.post(path, data=data).status_code == 409
-    s.process()
 
 
 @pytest.mark.parametrize("live", [True, False])
@@ -125,33 +124,33 @@ def test_one_click(tmp_path, live, choice):
     assert ("DRY RUN" in s.api.sent[0]["subject"]) != live
     s.notify()
     assert len(s.api.sent) == 1
-    s.sql("update notice set sent=sent-7201")
+    s.store.run("update notice set sent=sent-7201")
     s.notify()
     assert len(s.api.sent) == 2 and "Reminder:" in s.api.sent[-1]["subject"]
     decision(s, choice)
-    s.process()
     s.notify()
     assert len(s.api.sent) == 2
-    item = s.sql("select * from item")[0]
+    item = s.store.run("select * from item")[0]
     assert item["decision"] == ("ignored" if choice else "approved")
-    assert item["state"] == ("done" if live else item["decision"])
+    assert item["state"] == "completed"
     if live:
         assert len(s.api.posts) == int(not choice)
-        assert s.api.writes[-2:] == ["source", "reviews"]
+        assert s.api.writes.count("notice-1") == s.api.writes.count("notice-2") == 1
+        assert s.api.writes[-1] == "abc"
     else:
         assert not s.api.writes
-        assert s.sql("select verdict from prediction") == [{"verdict": "review"}]
+        assert s.store.run("select verdict from prediction") == [{"verdict": "review"}]
 
 
 def test_normal(tmp_path):
     s = build(tmp_path, True)
-    s.ingest()
+    s.poll()
     assert len(s.api.posts) == 1 and not s.api.sent
     assert (
         s.api.posts[0]["transactions"][0]["notes"]
         == "Gmail message ID: abc; Gmail thread ID: source; transaction index: 1"
     )
-    assert s.api.writes[-1] == "source"
+    assert s.api.writes[-1] == "abc"
 
 
 def test_mixed(tmp_path):
@@ -161,9 +160,9 @@ def test_mixed(tmp_path):
         [TX, dict(TX, index=2, imported_id="gmail:abc:txn:2", requires_review=True)],
     )
     assert len(s.api.sent) == len(s.api.posts) == 1
-    assert "source" not in s.api.writes
-    assert [x["state"] for x in s.sql("select state from item order by idx")] == [
-        "done",
+    assert "abc" not in s.api.writes
+    assert [x["state"] for x in s.store.run("select state from item order by idx")] == [
+        "verified",
         "pending",
     ]
 
@@ -172,15 +171,15 @@ def test_retry_verification(tmp_path, monkeypatch):
     monkeypatch.setattr(Fake, "lookup", lambda self, *a: [])
     s = build(tmp_path, True)
     assert len(s.api.posts) == 3 and len(s.api.sent) == 1
-    assert "source" not in s.api.writes
+    assert "abc" not in s.api.writes
     decision(s)
-    assert s.sql("select state from item")[0]["state"] == "approved"
-    assert "source" not in s.api.writes
+    assert s.store.run("select state from item")[0]["state"] == "failed"
+    assert "abc" not in s.api.writes
 
 
 def test_concurrent(tmp_path):
     s = build(tmp_path, False, [dict(TX, requires_review=True)])
-    nonce = s.sql("select nonce from notice")[0]["nonce"]
+    nonce = s.store.run("select nonce from notice")[0]["nonce"]
     assert not s.store.decide(
         KEY, sign(KEY, nonce, "approved").replace("approved", "ignored")
     )
@@ -203,7 +202,7 @@ def test_alias(word):
 
 def test_dry_boundaries(tmp_path):
     s = build(tmp_path)
-    assert s.sql("select verdict from prediction") == [{"verdict": "import"}]
+    assert s.store.run("select verdict from prediction") == [{"verdict": "import"}]
     s.api.existing = [{"notes": "Auto clear on: 2025-12-01", "id": "one"}]
     s.clear()
     assert not s.api.writes and not s.api.sent
@@ -230,7 +229,7 @@ def test_gmail_404():
         a = Clients(dict(env, MODE="live"), client)
         a.labels = {"activebudget/processed": "p"}
         a.modify("abc", ["processed"], cleanup=True)
-        a.trash_thread("abc")
+        a.trash_message("abc")
         with pytest.raises(httpx.HTTPStatusError):
             a.read("abc")
 
@@ -355,7 +354,7 @@ def test_partial_retry(tmp_path, monkeypatch):
     s = build(tmp_path, True, [TX, dict(TX, index=2, imported_id="gmail:abc:txn:2")])
     assert [len(p["transactions"]) for p in s.api.posts] == [2, 1]
     assert s.api.posts[1]["transactions"][0]["imported_id"].endswith(":2")
-    assert all(r["state"] == "done" for r in s.sql("select state from item"))
+    assert all(r["state"] == "completed" for r in s.store.run("select state from item"))
     assert not s.api.sent
 
 
@@ -368,7 +367,7 @@ def test_missing_approved_source(tmp_path, monkeypatch):
     monkeypatch.setattr(s.api, "read", missing)
     decision(s)
     assert not s.api.posts and "source" not in s.api.writes
-    assert s.sql("select state from item")[0]["state"] == "approved"
+    assert s.store.run("select state from item")[0]["state"] == "failed"
 
 
 def test_requeue(tmp_path, monkeypatch):
@@ -378,7 +377,7 @@ def test_requeue(tmp_path, monkeypatch):
     monkeypatch.setattr(Fake, "extract", bad)
     s = build(tmp_path, True)
     assert s.api.writes[-1] == ("abc", ["queued"], ["processing"])
-    assert s.sql("select state from mail")[0]["state"] == "queued"
+    assert s.store.run("select state from mail")[0]["state"] == "queued"
     assert not s.api.sent and not s.api.posts
 
 
@@ -391,10 +390,10 @@ def test_restart_after_lost_response(tmp_path, monkeypatch):
 
     monkeypatch.setattr(Fake, "actual", interrupted)
     s = build(tmp_path, True)
-    restarted = Service(Store(tmp_path / "test.db"), s.api, KEY)
-    restarted.ingest()
+    restarted = Service(Store(tmp_path / "test.db", "live"), s.api, KEY)
+    restarted.poll()
     assert len(s.api.posts) == 1 and not s.api.sent
-    assert s.sql("select state from item")[0]["state"] == "done"
+    assert s.store.run("select state from item")[0]["state"] == "completed"
 
 
 def test_deposit_date():
@@ -510,7 +509,8 @@ def test_http_contract():
 
 
 def test_app(tmp_path, monkeypatch):
-    from budget.main import BackgroundScheduler, make_app
+    from budget.main import make_app
+    from budget.scheduler import BackgroundScheduler
 
     env = dict.fromkeys(
         (
@@ -563,9 +563,7 @@ def test_app(tmp_path, monkeypatch):
             tmp_path / "live.sqlite"
         ).exists()
     assert {job.id for job in jobs} == {
-        "discover",
-        "ingest",
-        "process",
+        "poll",
         "notify",
         "clear",
     }
@@ -576,7 +574,7 @@ def test_comparison(tmp_path):
     from tools.compare import FIELDS, compare
 
     s = build(tmp_path)
-    t = json.loads(s.sql("select payload from item")[0]["payload"])
+    t = json.loads(s.store.run("select payload from item")[0]["payload"])
     base = {k: t.get(k) for k in FIELDS} | {
         "mid": "abc",
         "index": 1,
@@ -635,7 +633,7 @@ def test_persistent_trace(tmp_path, caplog):
     assert "Private Cafe" not in str(lines[1:])
     assert "gmail:abc" not in str(lines[1:])
     assert list(timeline(store.path, item=1))[0]["merchant"] == TX["merchant"]
-    s.sql("delete from trace")
+    s.store.run("delete from trace")
     assert list(timeline(store.path, item=1))[-1]["event"] == "no_detailed_trace"
 
 
@@ -677,3 +675,73 @@ def test_recovered_failure_visible(caplog):
         log("ingest_failure", error="ReadTimeout")
     assert caplog.records[-1].fields["outcome"] == "with_errors"
     assert caplog.records[-1].fields["errors"] == 1
+
+
+def test_cleanup_retry_only(tmp_path):
+    s = build(tmp_path, True, [dict(TX, requires_review=True)])
+
+    def trash(mid):
+        if mid == "notice-1":
+            raise TimeoutError
+        s.api.writes.append(mid)
+
+    s.api.trash_message = trash
+    decision(s)
+    assert "abc" not in s.api.writes
+    assert s.store.run("select state,cleanup from item") == [
+        dict(state="verified", cleanup="failed")
+    ]
+    s.api.trash_message = s.api.writes.append
+    s.poll()
+    assert len(s.api.posts) == 1
+    assert [x for x in s.api.writes if isinstance(x, str)][-2:] == ["notice-1", "abc"]
+    assert s.store.run("select cleanup from item") == [dict(cleanup="completed")]
+
+
+def test_migrate_legacy(tmp_path):
+    import sqlite3
+
+    from budget.store import SCHEMA
+
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(SCHEMA)
+        db.execute("insert into mail(mid,state) values('a','active')")
+        db.executemany(
+            "insert into item(mid,idx,payload,state,decision) values('a',?,'{}',?,?)",
+            [(1, "simulated", None), (2, "approved", "approved"), (3, "pending", None)],
+        )
+        db.execute("insert into notice(item,nonce,created) values(3,'legacy',1)")
+    Store(path)
+    s = Store(path)
+    assert s.run("select state,decision from item order by idx") == [
+        dict(state="completed", decision=None),
+        dict(state="completed", decision="approved"),
+        dict(state="pending", decision=None),
+    ]
+    assert s.decide(KEY, sign(KEY, "legacy", "ignored"))
+    assert not s.work(False)
+    with pytest.raises(ValueError):
+        Store(path, "live")
+
+
+def test_batch_windows():
+    from unittest.mock import Mock
+
+    from budget.batch import Batch
+
+    api = Mock()
+    api.lookup.return_value = [{"date": "2026-09-01"}, {"date": "2026-09-10"}]
+    batch = Batch(api)
+    first = dict(account="a", date="2026-09-04")
+    second = dict(account="a", date="2026-09-07")
+    batch.plan([dict(state="ready", t=t) for t in (first, second)])
+    assert batch.existing(first) == [{"date": "2026-09-01"}]
+    assert batch.existing(second) == [{"date": "2026-09-10"}]
+    api.lookup.assert_called_once_with("a", "2026-09-01", "2026-09-10")
+    assert batch.references() is batch.references()
+    api.references.assert_called_once()
+    batch.invalidate("a")
+    batch.existing(first)
+    batch.references()
+    assert api.lookup.call_count == api.references.call_count == 2

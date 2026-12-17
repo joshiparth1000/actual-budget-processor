@@ -1,11 +1,11 @@
 import hmac
-import json
 import secrets
 import sqlite3
 import time
 from contextlib import closing
 
 from .log import identity, log
+from .models import Cleanup, Decision, Outcome, State, Transaction
 from .rules import norm
 
 SCHEMA = """
@@ -31,11 +31,159 @@ CREATE TABLE IF NOT EXISTS prediction(item INTEGER PRIMARY KEY,stamp REAL,rule T
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, mode="dry-run"):
+        self.mode = mode
         self.path = path
         with closing(self.connect()) as db:
             db.execute("pragma journal_mode=WAL")
             db.executescript(SCHEMA)
+            self.migrate(db)
+
+    def migrate(self, db):
+        """Map legacy rows once, in a single SQLite transaction. Never replay a completed import."""
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("pragma user_version").fetchone()[0] == 0:
+            db.execute("alter table item add column mode TEXT")
+            db.execute("alter table item add column outcome TEXT")
+            db.execute("alter table item add column cleanup TEXT")
+            db.execute("alter table notice add column cleaned REAL")
+            db.execute(
+                """update item set mode=?,
+                cleanup=case when ?='dry-run' then 'not_applicable' when state='done' then 'completed' else 'pending' end,
+                outcome=case when state='simulated' then 'simulated' when state='skipped' or decision='ignored' then 'skipped' end,
+                state=case when state in ('simulated','done') then 'completed'
+                    when state='resolved' then 'verified'
+                    when state in ('approved','ignored') and ?='dry-run' then 'completed'
+                    when state in ('approved','ignored','skipped') then 'ready' else state end""",
+                (self.mode, self.mode, self.mode),
+            )
+            db.execute("pragma user_version=1")
+        if db.execute(
+            "select 1 from item where mode<>? limit 1", (self.mode,)
+        ).fetchone():
+            raise ValueError("Database mode mismatch")
+        db.commit()
+
+    def enqueue(self, mid):
+        self.run("insert or ignore into mail(mid) values(?)", (mid,))
+
+    def queued(self):
+        return self.run(
+            "select mid from mail where state='queued' order by created, rowid"
+        )
+
+    def mail_error(self, mid, error):
+        self.run("update mail set error=? where mid=?", (error, mid))
+
+    def items(self, mid):
+        return self.run("select id,idx,mid from item where mid=? order by idx", (mid,))
+
+    def work(self, decisions_only):
+        return self.run(
+            """select i.*,m.thread from item i join mail m using(mid)
+            where (i.state in ('ready','failed') or (i.state='pending' and i.mode='dry-run'
+             and not exists(select 1 from prediction where item=i.id)))
+             and (?=0 or i.decision is not null) order by m.created,i.mid,i.idx""",
+            (decisions_only,),
+        )
+
+    def event(self, item, event, detail=None):
+        self.run(
+            "insert into audit(item,stamp,event,detail) values(?,?,?,?)",
+            (item, time.time(), event, detail),
+        )
+        log(event, item=item)
+
+    def failure(self, row, error):
+        self.run(
+            """update item set error=?,
+        state=case when state='ready' then 'failed' else state end,
+        outcome=case when state in ('ready','failed') then 'failed' else outcome end
+        where id=? and state=?""",
+            (error, row["id"], row["state"]),
+        )
+        self.event(row["id"], "retry needed", error)
+
+    def predict(self, row, verdict, detail):
+        self.run(
+            "insert or ignore into prediction values(?,?,?,?,?)",
+            (
+                row["id"],
+                time.time(),
+                row["t"]["review_classification"],
+                verdict,
+                detail,
+            ),
+        )
+        log(
+            "prediction",
+            **identity(row),
+            verdict=verdict,
+            classification=row["t"]["review_classification"],
+            simulated=True,
+        )
+
+    def reviews(self):
+        return self.run("""select i.*,
+        exists(select 1 from notice where item=i.id and sent is not null) as reminder,
+        (select detail from audit where item=i.id and event='pending' order by id desc limit 1) as reason
+        from item i where state='pending'""")
+
+    def history(self, row):
+        return [
+            x["decision"]
+            for x in self.run(
+                "select decision from item where account=? and merchant=? and decision is not null and (mode='dry-run' or state in ('ready','failed'))",
+                (row["account"], row["merchant"]),
+            )
+        ]
+
+    def save_evidence(self, item, evidence):
+        self.run("update item set evidence=? where id=?", (evidence, item))
+
+    def pending(self, item):
+        return bool(
+            self.run("select 1 from item where id=? and state='pending'", (item,))
+        )
+
+    def sent(self, notice, msg):
+        self.run(
+            "update notice set sent=?,mid=?,thread=? where id=?",
+            (time.time(), msg["id"], msg.get("threadId"), notice),
+        )
+
+    def outstanding_notices(self):
+        return self.run("""select i.id,i.mid,i.idx,n.id notice,n.mid message from notice n join item i on i.id=n.item
+        where n.cleaned is null and n.mid is not null and i.state='verified' order by n.id""")
+
+    def notice_clean(self, notice):
+        self.run("update notice set cleaned=? where id=?", (time.time(), notice))
+
+    def sources_to_clean(self):
+        return self.run("""select distinct i.mid from item i where i.state='verified'
+            and not exists(select 1 from item sibling where sibling.mid=i.mid and sibling.state not in ('verified','completed'))
+            and not exists(select 1 from notice n join item j on n.item=j.id where j.mid=i.mid and n.mid is not null and n.cleaned is null)""")
+
+    def cleanup_error(self, mid, error):
+        self.run(
+            "update item set cleanup=?,error=? where mid=? and state='verified'",
+            (Cleanup.FAILED, error, mid),
+        )
+
+    def complete(self, mid):
+        with closing(self.connect()) as db, db:
+            now = time.time()
+            rows = db.execute(
+                "update item set state=?,cleanup=?,processed=?,error=null where mid=? and state='verified' returning id,mid,idx",
+                (State.DONE, Cleanup.DONE, now, mid),
+            ).fetchall()
+            db.execute("update mail set state='done' where mid=?", (mid,))
+            db.executemany(
+                "insert into audit(item,stamp,event) values(?,?,?)",
+                [(r["id"], now, State.DONE) for r in rows],
+            )
+        for row in rows:
+            log("completed", **identity(row), cleanup=Cleanup.DONE)
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -56,25 +204,34 @@ class Store:
             ).rowcount:
                 raise ValueError("Already parsed")
             for t in rows:
+                tx = Transaction.model_validate(t)
+                state = State.REVIEW if t["state"] == "pending" else State.READY
+                outcome = Outcome.SKIPPED if t["state"] == "skipped" else None
                 db.execute(
-                    "insert into item(mid,idx,payload,state,account,merchant) values(?,?,?,?,?,?)",
+                    "insert into item(mid,idx,payload,state,account,merchant,mode,cleanup,outcome) values(?,?,?,?,?,?,?,?,?)",
                     (
                         mid,
                         t["index"],
-                        json.dumps(t),
-                        t["state"],
-                        t["account"],
-                        norm(t["merchant"]),
+                        tx.model_dump_json(exclude={"state"}),
+                        state,
+                        tx.account,
+                        norm(tx.merchant),
+                        self.mode,
+                        Cleanup.PENDING if self.mode == "live" else Cleanup.NONE,
+                        outcome,
                     ),
                 )
 
-    def transition(self, row, state, detail=None):
+    def transition(
+        self, row, state: State, detail=None, outcome: Outcome | None = None
+    ):
         with closing(self.connect()) as db, db:
             if not db.execute(
-                "update item set state=?,error=null,processed=? where id=? and state=?",
+                "update item set state=?,outcome=?,error=null,processed=? where id=? and state=?",
                 (
                     state,
-                    time.time() if state == "done" else None,
+                    outcome,
+                    time.time() if state == State.DONE else None,
                     row["id"],
                     row["state"],
                 ),
@@ -112,7 +269,7 @@ class Store:
     def decide(self, key, token):
         try:
             nonce, action, _ = token.split(".")
-            if action not in ("approved", "ignored") or not hmac.compare_digest(
+            if action not in Decision or not hmac.compare_digest(
                 sign(key, nonce, action), token
             ):
                 return False
@@ -121,9 +278,15 @@ class Store:
         now = time.time()
         with closing(self.connect()) as db, db:
             row = db.execute(
-                """update item set state=?,decision=?,decided=? where state='pending' and id=(
+                """update item set state=?,decision=?,decided=?,outcome=? where state='pending' and id=(
    select item from notice n where nonce=?) returning id,mid,idx""",
-                (action, action, now, nonce),
+                (
+                    State.READY if self.mode == "live" else State.DONE,
+                    action,
+                    now,
+                    Outcome.SKIPPED if action == Decision.DENY else None,
+                    nonce,
+                ),
             ).fetchone()
         if row:
             log("decision_recorded", decision=action, **identity(row))

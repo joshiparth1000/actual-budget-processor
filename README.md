@@ -1,6 +1,6 @@
 # Actual Budget processor
 
-Port of the active **ActualBudget Import Transaction** n8n workflow. [PARITY.md](PARITY.md) maps all 108 nodes and outputs. The K3s dry run is staged with the scheduler disabled pending Gmail authorization.
+Port of the active **ActualBudget Import Transaction** n8n workflow. [PARITY.md](PARITY.md) maps all 108 nodes and outputs. The checked-in manifest defaults to scheduling disabled. The running deployment can override this.
 
 ## Runtime
 
@@ -8,8 +8,8 @@ Use one Python process, one replica and a persistent writable /data volume. The 
 
 | Setting | Meaning |
 |---|---|
-| SCHEDULER_ENABLED | Explicitly false in deployment.yaml while staging. Enabling starts the five scheduled jobs and requires full credentials. |
-| MODE | Defaults to dry-run. Only live enables Gmail label and thread modifications and Actual writes. Each mode opens a separate SQLite file. |
+| SCHEDULER_ENABLED | Explicitly false in deployment.yaml while staging. Enabling starts the three scheduled jobs and requires full credentials. |
+| MODE | Defaults to dry-run. Only live enables Gmail label changes and individual message cleanup and Actual writes. Each mode opens a separate SQLite file. |
 | CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN | Gmail OAuth offline credentials for the source mailbox. Dry run needs read and send access. Live requires gmail.modify. Gmail must have the four existing activebudget labels. |
 | ACTUAL_URL, BUDGET_ID | API root including /v1 (default http://actualbudget-api:5007/v1) and budget sync ID |
 | ACTUAL_HEADER, ACTUAL_KEY | Header name (default X-API-KEY) and complete value, including any prefix required by the server. Check against the deployed adapter. |
@@ -43,7 +43,11 @@ The tool reports aggregate differences, one-sided records, ambiguous baselines a
 
 The local test suite uses mock services and synthetic emails. Six historical candidates from five n8n executions matched on routing and compared fields using saved model outputs. No production fixtures are included. The sample contained four imports and two reviews. It did not exercise every path. Live model output, Gmail OAuth, real email clicks and external writes still require validation. Actual reference reads and rejection of invalid webhook requests were verified in staging.
 
-The code preserves thread-level trash in live mode, including its impact on unrelated messages grouped into the same Gmail thread. Approval processing runs on the existing quarter-hour offset. Explicit per-transaction review flags override top-level policy defaults. Historical recommendation input follows the published approved/ignored status filter, which excludes processed decisions. The new database starts empty. Existing records and pending decisions have not been migrated.
+Discovery and ingestion run together every five minutes. Live clicks enqueue decision processing on the same worker immediately after the decision commits. The next poll picks up unfinished work. Reminder checks run every quarter hour after a two-hour wait. Nightly clearing runs at 23:55 Phoenix time.
+
+Each batch shares reference data and merges overlapping account lookups, retaining the original three-day window on either side of each transaction. Writes invalidate cached results. The database tracks mode, decision, processing state, import outcome and cleanup separately. On first startup the service migrates its own SQLite records in place. Existing n8n decisions remain in n8n.
+
+Live cleanup trashes each resolved item's review messages and reminders by Gmail message ID. The source alert stays until all siblings resolve and notice cleanup succeeds. Failed cleanup retries without replaying verified imports. Dry-run decisions never trigger cleanup or Actual writes.
 
 Implementation differences include signed action-specific links, stricter date and index validation, retrying missing imports only, and per-item failure isolation. Multiple unresolved verification matches stop automatic completion. The AI prompt uses the exported system instructions and schema with an explicit untrusted-input instruction. Gmail MIME parsing and structured output enforcement may differ from n8n. Do not switch to live while the original writer is enabled.
 
