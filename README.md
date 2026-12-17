@@ -63,3 +63,17 @@ Use mail_ref to find all events for one Gmail message, trace_id for a single tra
     kubectl -n automation logs deploy/actual-budget-processor --since=24h | jq -c 'select(.item == 42 or .event == "job_failed" or .outcome == "with_errors")'
 
 A job finishing with errors may still have recovered. Look for model_failed followed by model_validated, the duplicate_check counts, routing reason, verification attempts and final state_changed. Request durations and model durations overlap. Token counts are available when the upstream model reports usage.
+
+## Pattern learning in dry run
+
+The dry-run poll fingerprints bank, subject family, ordered field labels and HTML layout. Ten parsers cover Chase purchases and pending credits, Citi transactions, Capital One purchases and posted credits, and Wells Fargo summaries, payroll, sent and received Zelle payments and mobile deposits. The existing searches still decide which alerts enter the workflow. An hourly read-only scan of the last two days, including Trash, inventories additional transaction-related subjects from the same senders in layout_sample. These samples never trigger model extraction, reviews or transaction processing.
+
+The SQLite pattern registry tracks observations by distinct Gmail ID. The normal configured model independently extracts and classifies alerts. For unfamiliar single-transaction layouts, the model may select from fixed field labels and directions. These choices cannot contain executable expressions. Unsupported layouts fall back to the normal model. An altered structure gets a separate fingerprint. No raw email body is stored by the learner.
+
+Promotion requires ten distinct messages matching both parsed fields and corresponding Actual imports identified by Gmail ID and transaction index. This assumes n8n remains the only writer. It does not inspect n8n execution logs. The checks cover count, signed cents, account, merchant, date and import identity. Missing or unimported evidence cannot promote a layout. Pending comparisons retry every 15 minutes for 30 days. One mismatch suspends use and two disable the fingerprint. Review clicks do not train financial or review policy.
+
+Only active Chase and Citi purchases with repeated, consistent merchant and category history, an unambiguous verified account, unchanged wording and no hold indicators can skip model extraction. Every fifth observation still uses the model. Other templates retain the model for policy checks. The learner never runs in live mode.
+
+JSON events include pattern_discovered, pattern_comparison, pattern_validation, pattern_writer_comparison, pattern_direct and pattern_outside_queue. Inspect aggregate progress without displaying mail contents using the following query in the dry-run database.
+
+    SELECT bank,kind,fingerprint,status,observations,verified,failures FROM pattern ORDER BY last_seen DESC;

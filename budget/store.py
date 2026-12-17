@@ -1,14 +1,24 @@
 import hmac
+import json
 import secrets
 import sqlite3
 import time
 from contextlib import closing
 
-from .log import identity, log
+from .learning import MIN_SAMPLES
+from .log import identity, log, ref
 from .models import Cleanup, Decision, Outcome, State, Transaction
 from .rules import norm
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS layout_sample(mail_ref TEXT PRIMARY KEY,bank TEXT,kind TEXT,fingerprint TEXT,candidates INTEGER,stamp REAL);
+CREATE TABLE IF NOT EXISTS pattern_scan(id INTEGER PRIMARY KEY,stamp REAL);
+
+CREATE TABLE IF NOT EXISTS pattern(fingerprint TEXT PRIMARY KEY,bank TEXT,kind TEXT,rule TEXT,status TEXT,first_seen REAL,last_seen REAL,observations INTEGER,verified INTEGER,failures INTEGER);
+CREATE TABLE IF NOT EXISTS observation(mid TEXT PRIMARY KEY REFERENCES mail(mid),fingerprint TEXT REFERENCES pattern(fingerprint),binding TEXT,policy TEXT,method TEXT,differences TEXT,external TEXT,created REAL,checked REAL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS observation_pattern ON observation(fingerprint);
+CREATE INDEX IF NOT EXISTS observation_binding ON observation(binding);
+
 CREATE TABLE IF NOT EXISTS trace(stamp REAL,mail_ref TEXT,item INTEGER,entry TEXT);
 CREATE INDEX IF NOT EXISTS trace_mail ON trace(mail_ref,stamp);
 CREATE INDEX IF NOT EXISTS trace_time ON trace(stamp);
@@ -195,7 +205,98 @@ class Store:
         with closing(self.connect()) as db, db:
             return [dict(row) for row in db.execute(sql, args)]
 
-    def save(self, mail, rows):
+    def scout_due(self, now):
+        return not self.run("select 1 from pattern_scan where stamp>?", (now - 3600,))
+
+    def seen_layout(self, mid):
+        return bool(
+            self.run(
+                "select 1 from mail where mid=? union all select 1 from layout_sample where mail_ref=?",
+                (mid, ref(mid)),
+            )
+        )
+
+    def record_layout(self, mid, bank, kind, key, count, now):
+        self.run(
+            "insert or ignore into layout_sample values(?,?,?,?,?,?)",
+            (ref(mid), bank, kind, key, count, now),
+        )
+
+    def scanned(self, now):
+        self.run("insert or replace into pattern_scan values(1,?)", (now,))
+
+    def pattern(self, key):
+        return next(
+            iter(self.run("select * from pattern where fingerprint=?", (key,))), None
+        )
+
+    def bindings(self, binding):
+        return {
+            row["account"]
+            for row in self.run(
+                """select distinct account from observation join item using(mid)
+        where binding=? and external='[]'""",
+                (binding,),
+            )
+        }
+
+    def verified_examples(self, key, binding, policy):
+        return [
+            json.loads(r["payload"])
+            for r in self.run(
+                """select payload from observation join item using(mid)
+            where fingerprint=? and binding=? and policy=? and method='model' and external='[]' and differences='[]'""",
+                (key, binding, policy),
+            )
+        ]
+
+    def unverified(self, now):
+        return self.run(
+            """select o.mid,i.payload from observation o join item i using(mid)
+          where external is null and differences='[]' and checked<? and created>?
+          order by o.mid,i.idx""",
+            (now - 900, now - 30 * 86400),
+        )
+
+    def verify_pattern(self, mid, diff):
+        with closing(self.connect()) as db, db:
+            row = db.execute(
+                "update observation set external=?,checked=? where mid=? and external is null returning fingerprint",
+                (None if diff is None else json.dumps(diff), time.time(), mid),
+            ).fetchone()
+            if row and diff is not None:
+                log("pattern_writer_comparison", pattern=row[0], differences=diff)
+                self.refresh_pattern(db, row[0])
+
+    def refresh_pattern(self, db, key):
+        total, verified, bad = db.execute(
+            """select count(*),count(*) filter(where external='[]'),
+           count(*) filter(where differences!='[]' or external!='[]') from observation where fingerprint=?""",
+            (key,),
+        ).fetchone()
+        status = (
+            "disabled"
+            if bad >= 2
+            else "investigate"
+            if bad
+            else "active"
+            if verified >= MIN_SAMPLES
+            else "learning"
+        )
+        db.execute(
+            "update pattern set status=?,observations=?,verified=?,failures=?,last_seen=? where fingerprint=?",
+            (status, total, verified, bad, time.time(), key),
+        )
+        log(
+            "pattern_validation",
+            pattern=key,
+            status=status,
+            observations=total,
+            verified=verified,
+            failures=bad,
+        )
+
+    def save(self, mail, rows, observation=None):
         with closing(self.connect()) as db, db:
             mid = mail["id"]
             if not db.execute(
@@ -221,6 +322,18 @@ class Store:
                         outcome,
                     ),
                 )
+
+            if observation and self.mode == "dry-run":
+                key, bank, kind, rule, binding, diff, policy, method = observation
+                db.execute(
+                    "insert or ignore into pattern(fingerprint,bank,kind,rule,first_seen) values(?,?,?,?,?)",
+                    (key, bank, kind, rule, time.time()),
+                )
+                db.execute(
+                    "insert into observation(mid,fingerprint,binding,differences,created,policy,method) values(?,?,?,?,?,?,?)",
+                    (mid, key, binding, diff, time.time(), policy, method),
+                )
+                self.refresh_pattern(db, key)
 
     def transition(
         self, row, state: State, detail=None, outcome: Outcome | None = None

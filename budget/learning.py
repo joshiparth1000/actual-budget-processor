@@ -1,0 +1,298 @@
+"""Observe dry-run messages, verify against the production writer, and gate rules."""
+
+import json
+import re
+import time
+from collections import defaultdict
+
+from .log import context, log, ref
+from .patterns import BANKS, DAY, LABEL, PROPOSAL, USD, digest, identify, learned, parse
+from .rules import norm
+
+MIN_SAMPLES = 10
+
+
+def policy_key(mail, body):
+    # Only dates, times and dollar values may vary in a previously validated purchase.
+    text = mail["subject"] + " " + body
+    for pattern in (USD, DAY, r"\b\d{1,2}:\d\d [AP]M\b"):
+        text = re.sub(pattern, "#", text)
+    return digest(text)
+
+
+def compare(rows, transactions):
+    if len(rows) != len(transactions):
+        return ["count"]
+    differences = []
+    for index, (source, model) in enumerate(zip(rows, transactions, strict=True), 1):
+        for field in ("amount_cents", "date", "merchant", "bank_reference"):
+            a, b = source[field], model.get(field)
+            if field in ("merchant", "bank_reference"):
+                a, b = norm(a), norm(b)
+            if a != b:
+                differences.append(f"{index}.{field}")
+        if model.get("index") != index:
+            differences.append(f"{index}.index")
+        if not model.get("account"):
+            differences.append(f"{index}.account")
+    return differences
+
+
+def evidence(items, receipts):
+    """Require the writer's exact Gmail identity and one saved row per index."""
+    if not receipts:
+        return None
+    if len(items) != len(receipts):
+        return ["count"]
+    differences = []
+    for index, tx in enumerate(items, 1):
+        hits = [r for i, r in receipts if i == index]
+        if len(hits) != 1:
+            return ["index"]
+        r = hits[0]
+        if not r.get("imported_id") or not r.get("imported_payee"):
+            return None
+        for field, key in (
+            ("account", "account"),
+            ("amount_cents", "amount"),
+            ("date", "date"),
+            ("imported_id", "imported_id"),
+        ):
+            if not tx.get(field) or tx[field] != r.get(key):
+                differences.append(f"{index}.{field}")
+        if norm(r.get("imported_payee")) != norm(tx.get("merchant")):
+            differences.append(f"{index}.merchant")
+    return differences
+
+
+class Learner:
+    def __init__(self, store, api):
+        self.store = store
+        self.api = api
+
+    def direct(self, mail, refs):
+        found = identify(mail)
+        if not found:
+            return
+        bank, kind, key, body = found
+        old = self.store.pattern(key)
+        if not old or old["status"] != "active" or old["observations"] % 5 == 4:
+            return
+        if bank not in ("citi", "chase") or kind != "purchase":
+            return
+        try:
+            rows = (
+                learned(body, json.loads(old["rule"]))
+                if old["rule"]
+                else parse(bank, kind, body, mail["date"])
+            )
+        except ValueError:
+            return
+        if len(rows) != 1:
+            return
+        source = rows[0]
+        if (
+            source["amount_cents"] >= 0
+            or source["amount_cents"] % 100 == 0
+            or source["bank_reference"]
+            or not source["suffix"]
+        ):
+            return
+        if re.search(
+            r"\b(hold|pending|temporary|verification|estimated|adjusted|authorization|preauthorization|gas|fuel|pump|hotel|rental|tip|kiosk|reference|confirmation|refund|reversed|scheduled|provisional|adjustment|trace|transaction id)\b",
+            body + " " + mail["subject"],
+            re.I,
+        ):
+            return
+        binding = digest(bank + "/" + source["suffix"])
+        accounts = self.store.bindings(binding)
+        if len(accounts) != 1:
+            return
+        account = next(iter(accounts))
+        if not any(
+            a["id"] == account and not a.get("closed") for a in refs["accounts"]
+        ):
+            return
+        history = self.store.verified_examples(key, binding, policy_key(mail, body))
+        if len(history) < 2:
+            return
+        category = history[0]["category"]
+        if category and not any(
+            c["id"] == category and not c.get("hidden") for c in refs["categories"]
+        ):
+            return
+        if any(
+            x["merchant"] != source["merchant"]
+            or x["category"] != category
+            or x["account"] != account
+            or x["requires_review"]
+            or x["review_classification"] != "none"
+            or x["amount_cents"] >= 0
+            or x.get("bank_reference")
+            or x.get("idempotency_source") != "gmail_fallback"
+            for x in history
+        ):
+            return
+        tx = dict(
+            index=1,
+            account=account,
+            merchant=source["merchant"],
+            category=category,
+            amount_cents=source["amount_cents"],
+            date=source["date"],
+            bank_reference=None,
+            imported_id=f"gmail:{mail['id']}:txn:1",
+            idempotency_source="gmail_fallback",
+            cleared=False,
+            transaction_id=None,
+            transaction_created=False,
+            duplicate_found=False,
+            requires_review=False,
+            review_reason=None,
+            review_classification="none",
+            message="Verified purchase template",
+        )
+        log("pattern_direct", pattern=key, bank=bank)
+        return {"transactions": [tx], "requires_review": False}, (
+            key,
+            bank,
+            kind,
+            old["rule"],
+            binding,
+            "[]",
+            policy_key(mail, body),
+            "direct",
+        )
+
+    def observe(self, mail, output):
+        found = identify(mail)
+        if not found:
+            return
+        bank, kind, key, body = found
+        old = self.store.pattern(key)
+        if not old:
+            log("pattern_discovered", bank=bank, kind=kind, pattern=key)
+        rule = json.loads(old["rule"]) if old and old["rule"] else None
+        rows = []
+        try:
+            if rule:
+                rows = learned(body, rule)
+            else:
+                rows = parse(bank, kind, body, mail["date"])
+        except ValueError:
+            if not old and len(output["transactions"]) == 1:
+                labels = LABEL.findall(body)[:80]
+                if all(
+                    any(label.lower() == v.lower() for v in options for label in labels)
+                    for k, options in PROPOSAL.items()
+                    if k != "direction"
+                ):
+                    try:
+                        suggestion = self.api.propose(labels, PROPOSAL)
+                        rows = learned(body, suggestion)
+                        rule = suggestion
+                    except Exception as exc:
+                        log(
+                            "pattern_proposal_rejected",
+                            pattern=key,
+                            reason=type(exc).__name__,
+                        )
+        txs = output["transactions"]
+        diff = compare(rows, txs) if rows else ["layout"]
+        suffix = rows[0]["suffix"] if rows else None
+        binding = digest(bank + "/" + suffix) if suffix else None
+        if not binding:
+            diff.append("account_unresolved")
+        if len({x.get("account") for x in txs}) != 1:
+            diff.append("account_mixed")
+        accounts = self.store.bindings(binding) if binding else set()
+        if accounts and accounts != {txs[0].get("account")}:
+            diff.append("account_conflict")
+        active = bool(old and old["status"] == "active" and not diff and accounts)
+        # Keep the model as an independent policy and review check even after promotion.
+        if active:
+            for tx, src in zip(txs, rows, strict=True):
+                tx.update(
+                    date=src["date"],
+                    amount_cents=src["amount_cents"],
+                    account=next(iter(accounts)),
+                )
+        log(
+            "pattern_comparison",
+            pattern=key,
+            kind=kind,
+            bank=bank,
+            method="deterministic" if active else "model",
+            differences=diff,
+            transactions=len(rows),
+        )
+        return (
+            key,
+            bank,
+            kind,
+            json.dumps(rule) if rule else None,
+            binding,
+            json.dumps(diff),
+            policy_key(mail, body),
+            "model",
+        )
+
+    def reconcile(self):
+        pending = self.store.unverified(time.time())
+        if not pending:
+            return
+        by_account = defaultdict(list)
+        for row in pending:
+            tx = json.loads(row["payload"])
+            by_account[tx["account"]].append(tx["date"])
+        receipts = defaultdict(list)
+        for account, dates in by_account.items():
+            for r in self.api.lookup(account, min(dates), max(dates)):
+                if r.get("tombstone") or r.get("error"):
+                    continue
+                match = re.search(
+                    r"Gmail message ID: ([^; ]+); Gmail thread ID: [^; ]+; transaction index: (\d+)\b",
+                    r.get("notes") or "",
+                )
+                if match:
+                    receipts[match[1]].append((int(match[2]), r))
+        groups = defaultdict(list)
+        for row in pending:
+            groups[row["mid"]].append(json.loads(row["payload"]))
+        for mid, items in groups.items():
+            with context(mail_ref=ref(mid)):
+                diff = evidence(items, receipts[mid])
+                self.store.verify_pattern(mid, diff)
+
+    def scout(self):
+        """Inventory missed templates only. No enqueue, AI extraction or notifications."""
+        now = time.time()
+        if not self.store.scout_due(now):
+            return
+        for sender in BANKS:
+            query = f'from:{sender} newer_than:2d in:anywhere -in:spam {{subject:transaction subject:purchase subject:credit subject:deposit subject:charged subject:payment subject:paid subject:Zelle subject:refund subject:"account update"}}'
+            for mid in self.api.search(query):
+                if self.store.seen_layout(mid):
+                    continue
+                with context(mail_ref=ref(mid)):
+                    try:
+                        mail = self.api.read(mid)
+                        result = identify(mail)
+                        if not result:
+                            continue
+                        bank, kind, key, body = result
+                        try:
+                            count = len(parse(bank, kind, body, mail["date"]))
+                        except ValueError:
+                            count = 0
+                        self.store.record_layout(mid, bank, kind, key, count, now)
+                        log(
+                            "pattern_outside_queue",
+                            bank=bank,
+                            kind=kind,
+                            pattern=key,
+                            candidates=count,
+                        )
+                    except Exception as exc:
+                        log("pattern_scan_skipped", reason=type(exc).__name__)
+        self.store.scanned(now)

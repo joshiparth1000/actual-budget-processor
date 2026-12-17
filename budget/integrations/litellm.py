@@ -117,3 +117,25 @@ Email body:
                 )
                 if attempt:
                     raise
+
+    def propose(self, labels, options):
+        """Only a sequence of known field names is needed. No mail values or code."""
+        result = self.request(
+            "POST",
+            self.env["LITELLM_URL"].rstrip("/") + "/chat/completions",
+            headers={"Authorization": "Bearer " + self.env["LITELLM_KEY"]},
+            timeout=25,
+            json={
+                "model": self.env.get("MODEL", "nemotron-super"),
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "Select a single bank transaction extraction layout. Return JSON with exactly one listed value per key, or {} if ambiguous. Choices: "
+                        + json.dumps(options),
+                    },
+                    {"role": "user", "content": json.dumps(labels)},
+                ],
+            },
+        )
+        return json.loads(result["choices"][0]["message"]["content"])

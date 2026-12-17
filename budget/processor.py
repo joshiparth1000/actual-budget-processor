@@ -10,6 +10,7 @@ from . import rules
 from .batch import Batch
 from .integrations.http import segment
 from .integrations.litellm import CONTRACT
+from .learning import Learner
 from .log import context, elapsed, identity, log, ref, traced_rows
 from .models import Decision, Outcome, State, Transaction
 from .review import Reviews
@@ -40,6 +41,7 @@ def body(group):
 class Service:
     def __init__(self, store, api, key):
         self.store = store
+        self.learner = None if api.live else Learner(store, api)
         self.reviews = Reviews(store, api, key)
         self.api = api
         self.live = api.live
@@ -87,6 +89,12 @@ class Service:
             with context(mail_ref=ref(row["mid"])):
                 self.ingest_mail(row["mid"], batch)
         self.process(batch)
+        if self.learner:
+            try:
+                self.learner.reconcile()
+                self.learner.scout()
+            except Exception as exc:
+                log("pattern_check_failed", error=error_name(exc))
 
     def ingest_mail(self, mid, batch):
         start = time.monotonic()
@@ -110,11 +118,22 @@ class Service:
                 payees=len(refs["payees"]),
             )
             stage = "extract"
-            output = self.api.extract(mail, refs)
+            direct = None
+            if self.learner:
+                try:
+                    direct = self.learner.direct(mail, refs)
+                except Exception as exc:
+                    log("pattern_fallback", error=error_name(exc))
+            output, observation = direct or (self.api.extract(mail, refs), None)
+            if self.learner and not direct:
+                try:
+                    observation = self.learner.observe(mail, output)
+                except Exception as exc:
+                    log("pattern_fallback", error=error_name(exc))
             stage = "policy"
             rows = rules.prepare(mail, output, refs)
             stage = "save"
-            self.store.save(mail, rows)
+            self.store.save(mail, rows, observation)
             log("candidates_saved", count=len(rows), duration_ms=elapsed(start))
             for saved in self.store.items(mid):
                 t = rows[saved["idx"] - 1]
