@@ -265,8 +265,11 @@ class Store:
                 (None if diff is None else json.dumps(diff), time.time(), mid),
             ).fetchone()
             if row and diff is not None:
-                log("pattern_writer_comparison", pattern=row[0], differences=diff)
-                self.refresh_pattern(db, row[0])
+                validation = self.refresh_pattern(db, row[0])
+        # TraceHandler writes through a separate SQLite connection.
+        if row and diff is not None:
+            log("pattern_writer_comparison", pattern=row[0], differences=diff)
+            log("pattern_validation", **validation)
 
     def refresh_pattern(self, db, key):
         total, verified, bad = db.execute(
@@ -287,8 +290,7 @@ class Store:
             "update pattern set status=?,observations=?,verified=?,failures=?,last_seen=? where fingerprint=?",
             (status, total, verified, bad, time.time(), key),
         )
-        log(
-            "pattern_validation",
+        return dict(
             pattern=key,
             status=status,
             observations=total,
@@ -333,7 +335,9 @@ class Store:
                     "insert into observation(mid,fingerprint,binding,differences,created,policy,method) values(?,?,?,?,?,?,?)",
                     (mid, key, binding, diff, time.time(), policy, method),
                 )
-                self.refresh_pattern(db, key)
+                validation = self.refresh_pattern(db, key)
+        if observation and self.mode == "dry-run":
+            log("pattern_validation", **validation)
 
     def transition(
         self, row, state: State, detail=None, outcome: Outcome | None = None

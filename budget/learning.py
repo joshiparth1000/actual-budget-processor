@@ -4,6 +4,7 @@ import json
 import re
 import time
 from collections import defaultdict
+from typing import NamedTuple
 
 from .log import context, log, ref
 from .patterns import BANKS, DAY, LABEL, PROPOSAL, USD, digest, identify, learned, parse
@@ -65,28 +66,52 @@ def evidence(items, receipts):
     return differences
 
 
+class Parsed(NamedTuple):
+    mail: dict
+    bank: str
+    kind: str
+    key: str
+    body: str
+    old: dict | None
+    rows: list
+
+
 class Learner:
     def __init__(self, store, api):
         self.store = store
         self.api = api
 
-    def direct(self, mail, refs):
+    def prepare(self, mail):
         found = identify(mail)
         if not found:
             return
         bank, kind, key, body = found
         old = self.store.pattern(key)
-        if not old or old["status"] != "active" or old["observations"] % 5 == 4:
-            return
-        if bank not in ("citi", "chase") or kind != "purchase":
-            return
+        if not old:
+            log("pattern_discovered", bank=bank, kind=kind, pattern=key)
         try:
             rows = (
                 learned(body, json.loads(old["rule"]))
-                if old["rule"]
+                if old and old["rule"]
                 else parse(bank, kind, body, mail["date"])
             )
         except ValueError:
+            rows = []
+        log(
+            "pattern_parsed",
+            bank=bank,
+            kind=kind,
+            pattern=key,
+            transactions=len(rows),
+            status=old["status"] if old else "new",
+        )
+        return Parsed(mail, bank, kind, key, body, old, rows)
+
+    def direct(self, parsed, refs):
+        mail, bank, kind, key, body, old, rows = parsed
+        if not old or old["status"] != "active" or old["observations"] % 5 == 4:
+            return
+        if bank not in ("citi", "chase") or kind != "purchase":
             return
         if len(rows) != 1:
             return
@@ -164,22 +189,10 @@ class Learner:
             "direct",
         )
 
-    def observe(self, mail, output):
-        found = identify(mail)
-        if not found:
-            return
-        bank, kind, key, body = found
-        old = self.store.pattern(key)
-        if not old:
-            log("pattern_discovered", bank=bank, kind=kind, pattern=key)
+    def observe(self, parsed, output):
+        mail, bank, kind, key, body, old, rows = parsed
         rule = json.loads(old["rule"]) if old and old["rule"] else None
-        rows = []
-        try:
-            if rule:
-                rows = learned(body, rule)
-            else:
-                rows = parse(bank, kind, body, mail["date"])
-        except ValueError:
+        if not rows:
             if not old and len(output["transactions"]) == 1:
                 labels = LABEL.findall(body)[:80]
                 if all(

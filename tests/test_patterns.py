@@ -135,12 +135,14 @@ def test_learning(tmp_path):
         m = mail(n)
         out = {"transactions": [dict(transaction(n), amount_cents=amount)]}
         db.enqueue(m["id"])
-        db.save(m, rules.prepare(m, out, REFS), learner.observe(m, out))
+        db.save(
+            m, rules.prepare(m, out, REFS), learner.observe(learner.prepare(m), out)
+        )
 
     for i in range(10):
         save(i)
     assert db.pattern(key)["status"] == "learning"
-    assert not learner.direct(mail(11), REFS)
+    assert not learner.direct(learner.prepare(mail(11)), REFS)
     api.lookup.return_value = [
         dict(
             account="a",
@@ -155,7 +157,7 @@ def test_learning(tmp_path):
     learner.reconcile()
     assert db.pattern(key)["status"] == "active"
     assert Store(db.path).pattern(key)["verified"] == 10
-    out, observation = learner.direct(mail(11), REFS)
+    out, observation = learner.direct(learner.prepare(mail(11)), REFS)
     assert out["transactions"][0]["imported_id"] == "gmail:11:txn:1"
     assert observation[-1] == "direct"
     for body in (
@@ -164,10 +166,10 @@ def test_learning(tmp_path):
         TEXT.replace("Shop", "Store"),
         TEXT + " Merchant Another",
     ):
-        assert not learner.direct(dict(mail(11), text=body), REFS)
+        assert not learner.direct(learner.prepare(dict(mail(11), text=body)), REFS)
     save(12, -2346)
     assert db.pattern(key)["status"] == "investigate"
-    assert not learner.direct(mail(13), REFS)
+    assert not learner.direct(learner.prepare(mail(13)), REFS)
     save(13, -2347)
     assert db.pattern(key)["status"] == "disabled"
 
@@ -179,11 +181,11 @@ def test_unknown(tmp_path):
     m = dict(mail(), subject="New purchase format", text=UNKNOWN)
     out = {"transactions": [transaction()]}
     learner = Learner(db, api)
-    obs = learner.observe(m, out)
+    obs = learner.observe(learner.prepare(m), out)
     assert json.loads(obs[3]) == RULE and obs[5] == "[]"
     db.enqueue(m["id"])
     db.save(m, rules.prepare(m, out, REFS), obs)
-    learner.observe(m, out)
+    learner.observe(learner.prepare(m), out)
     api.propose.assert_called_once()
     assert "Corner Shop" not in str(api.propose.call_args)
     for bad in (
@@ -238,6 +240,46 @@ def test_no_implied_approval_from_model(tmp_path):
         m = mail(i)
         out = {"transactions": [transaction(i)]}
         db.enqueue(m["id"])
-        db.save(m, rules.prepare(m, out, REFS), learner.observe(m, out))
+        db.save(
+            m, rules.prepare(m, out, REFS), learner.observe(learner.prepare(m), out)
+        )
     assert db.pattern(identify(mail())[2])["status"] == "learning"
-    assert not learner.direct(mail(15), REFS)
+    assert not learner.direct(learner.prepare(mail(15)), REFS)
+
+
+def test_trace_after_commit(tmp_path, caplog):
+    import logging
+
+    from budget.log import Formatter, TraceHandler, context
+
+    db = Store(tmp_path / "trace.db")
+    learner = Learner(db, Mock())
+    m = mail()
+    out = {"transactions": [transaction()]}
+    db.enqueue(m["id"])
+    logger = logging.getLogger("processor")
+    caplog.set_level(logging.INFO, logger="processor")
+    sink = TraceHandler(db)
+    sink.setFormatter(Formatter())
+    logger.addHandler(sink)
+    try:
+        with context(mail_ref="synthetic"):
+            db.save(
+                m, rules.prepare(m, out, REFS), learner.observe(learner.prepare(m), out)
+            )
+            db.verify_pattern(m["id"], [])
+    finally:
+        logger.removeHandler(sink)
+        sink.close()
+    events = [
+        json.loads(r["entry"])["event"]
+        for r in db.run("select entry from trace order by rowid")
+    ]
+    assert events[-3:] == [
+        "pattern_validation",
+        "pattern_writer_comparison",
+        "pattern_validation",
+    ]
+    assert not any(
+        getattr(r, "event", None) == "trace_write_failed" for r in caplog.records
+    )

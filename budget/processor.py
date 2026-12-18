@@ -118,16 +118,18 @@ class Service:
                 payees=len(refs["payees"]),
             )
             stage = "extract"
-            direct = None
+            parsed = direct = None
             if self.learner:
                 try:
-                    direct = self.learner.direct(mail, refs)
+                    parsed = self.learner.prepare(mail)
+                    if parsed:
+                        direct = self.learner.direct(parsed, refs)
                 except Exception as exc:
                     log("pattern_fallback", error=error_name(exc))
             output, observation = direct or (self.api.extract(mail, refs), None)
-            if self.learner and not direct:
+            if parsed and not direct:
                 try:
-                    observation = self.learner.observe(mail, output)
+                    observation = self.learner.observe(parsed, output)
                 except Exception as exc:
                     log("pattern_fallback", error=error_name(exc))
             stage = "policy"

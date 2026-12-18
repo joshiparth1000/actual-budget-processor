@@ -77,3 +77,7 @@ Only active Chase and Citi purchases with repeated, consistent merchant and cate
 JSON events include pattern_discovered, pattern_comparison, pattern_validation, pattern_writer_comparison, pattern_direct and pattern_outside_queue. Inspect aggregate progress without displaying mail contents using the following query in the dry-run database.
 
     SELECT bank,kind,fingerprint,status,observations,verified,failures FROM pattern ORDER BY last_seen DESC;
+
+## Extraction recovery
+
+Dry-run parsing runs before extraction and logs pattern_parsed with the candidate count. Only validated purchases meeting the existing direct-processing criteria may skip model checks. The primary MODEL defaults to nemotron-super with a 90-second HTTP timeout. On failure or invalid output the processor tries FALLBACK_MODEL once (gemini-flash-lite, 60 seconds) through the same LiteLLM key. Both routes must be allowed on that key. An empty fallback or the same alias disables the second attempt. These are HTTP operation timeouts, not a deadline for the entire poll. If both models fail the message stays queued. Pattern updates commit before the trace handler writes to SQLite.

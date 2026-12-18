@@ -469,6 +469,11 @@ def test_http_contract():
                 200, json={"messages": [{"id": "first"}], "nextPageToken": "next"}
             )
         if req.url.path.endswith("/completions"):
+            assert json.loads(req.content)["model"] == (
+                "nemotron-super"
+                if calls.count(req.url.path) == 1
+                else "gemini-flash-lite"
+            )
             prompt = json.loads(req.content)["messages"][1]["content"]
             assert "Notification ID: n" in prompt and "<p>html</p>" in prompt
             content = "{}" if calls.count(req.url.path) == 1 else json.dumps(answer)
@@ -745,3 +750,57 @@ def test_batch_windows():
     batch.existing(first)
     batch.references()
     assert api.lookup.call_count == api.references.call_count == 2
+
+
+def test_fallback_timeout(monkeypatch):
+    api = Clients(
+        dict(
+            BUDGET_ID="test", LITELLM_URL="https://invalid.example", LITELLM_KEY="test"
+        ),
+        None,
+    )
+    attempts = []
+
+    def timeout(*args, **kw):
+        attempts.append((kw["json"]["model"], kw["timeout"]))
+        raise httpx.ReadTimeout("unavailable")
+
+    monkeypatch.setattr(api, "request", timeout)
+    with pytest.raises(httpx.ReadTimeout):
+        api.extract(MAIL, REFS)
+    assert attempts == [("nemotron-super", 90), ("gemini-flash-lite", 60)]
+    attempts.clear()
+    api.env["MODEL"] = "gemini-flash-lite"
+    with pytest.raises(httpx.ReadTimeout):
+        api.extract(MAIL, REFS)
+    assert attempts == [("gemini-flash-lite", 90)]
+
+
+def test_parse_before_timeout_and_retry(tmp_path, caplog):
+    from budget.log import log
+
+    caplog.set_level(logging.INFO, logger="processor")
+    api = Fake(False, [TX])
+    api.read = lambda mid: dict(
+        MAIL,
+        sender="alerts@notify.wellsfargo.com",
+        subject="Your account update is here",
+        text="account ...1234 Withdrawals Some Shop $25.99 As of 09/14/2026",
+    )
+
+    def unavailable(*args):
+        log("model_started")
+        raise httpx.ReadTimeout("failed")
+
+    api.extract = unavailable
+    db = Store(tmp_path / "dry.db")
+    s = Service(db, api, KEY)
+    s.poll()
+    sequence = [getattr(r, "event", None) for r in caplog.records]
+    assert sequence.index("pattern_parsed") < sequence.index("model_started")
+    assert db.queued() == [{"mid": "abc"}]
+    assert not db.run("select * from item") and not api.sent and not api.writes
+    api.extract = lambda *args: {"transactions": [TX]}
+    s.poll()
+    assert db.run("select count(*) as n from observation") == [{"n": 1}]
+    assert not db.queued()

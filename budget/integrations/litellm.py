@@ -51,7 +51,6 @@ Email body:
 
     def extract(self, mail, refs):
         payload = {
-            "model": self.env.get("MODEL", "nemotron-super"),
             "messages": [
                 {
                     "role": "system",
@@ -66,17 +65,25 @@ Email body:
             ],
             "response_format": {"type": "json_object"},
         }
-        for attempt in range(2):
+        primary = self.env.get("MODEL", "nemotron-super")
+        fallback = self.env.get("FALLBACK_MODEL", "gemini-flash-lite")
+        attempts = [(primary, 90)]
+        if fallback and fallback != primary:
+            attempts.append((fallback, 60))
+        for attempt, (model, timeout) in enumerate(attempts):
+            retry = attempt + 1 < len(attempts)
+            if attempt:
+                log("model_fallback", primary=primary, model=model)
             start = time.monotonic()
-            fields = dict(model=payload["model"], model_attempt=attempt + 1)
-            log("model_started", **fields, timeout_seconds=180)
+            fields = dict(model=model, model_attempt=attempt + 1)
+            log("model_started", **fields, timeout_seconds=timeout)
             try:
                 answer = self.request(
                     "POST",
                     self.env["LITELLM_URL"].rstrip("/") + "/chat/completions",
                     headers={"Authorization": "Bearer " + self.env["LITELLM_KEY"]},
-                    json=payload,
-                    timeout=180,
+                    json=dict(payload, model=model),
+                    timeout=timeout,
                 )
                 usage = answer.get("usage") or {}
                 choice = answer["choices"][0]
@@ -103,6 +110,7 @@ Email body:
                 httpx.HTTPError,
                 jsonschema.ValidationError,
                 TypeError,
+                AttributeError,
             ) as exc:
                 if isinstance(exc, jsonschema.ValidationError):
                     fields["schema_path"] = "/".join(map(str, exc.absolute_schema_path))
@@ -113,9 +121,9 @@ Email body:
                     **fields,
                     error=type(exc).__name__,
                     duration_ms=elapsed(start),
-                    retry=attempt == 0,
+                    retry=retry,
                 )
-                if attempt:
+                if not retry:
                     raise
 
     def propose(self, labels, options):
@@ -126,7 +134,6 @@ Email body:
             headers={"Authorization": "Bearer " + self.env["LITELLM_KEY"]},
             timeout=25,
             json={
-                "model": self.env.get("MODEL", "nemotron-super"),
                 "response_format": {"type": "json_object"},
                 "messages": [
                     {
