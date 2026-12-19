@@ -6,8 +6,8 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    - host: budget.pajos.us
-      http:
+    - host: budget-review.pajos.us
+      http: &reviewRoutes
         paths:
           - path: /webhook/activebudget-review-confirm
             pathType: Exact
@@ -23,3 +23,6 @@ spec:
                 name: actual-budget-processor
                 port:
                   number: 80
+    # Preserve previously issued links for clients without the Actual service worker.
+    - host: budget.pajos.us
+      http: *reviewRoutes

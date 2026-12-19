@@ -39,7 +39,7 @@ spec:
             - name: LITELLM_URL
               value: http://litellm.litellm.svc.cluster.local:4000/v1
             - name: PUBLIC_URL
-              value: https://budget.pajos.us
+              value: https://budget-review.pajos.us
             - name: SCHEDULER_ENABLED
               value: "false"
             - name: MODE
