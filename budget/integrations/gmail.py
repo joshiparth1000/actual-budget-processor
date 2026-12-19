@@ -54,6 +54,9 @@ class Gmail(Transport):
             )
         ):
             raise PermissionError("dry run")
+        return self._gmail_request(path, method, **kw)
+
+    def _gmail_request(self, path, method, **kw):
         if time.monotonic() >= self.expires:
             result = self.request(
                 "POST",
@@ -110,6 +113,37 @@ class Gmail(Transport):
         except httpx.HTTPStatusError as e:
             if not cleanup or e.response.status_code != 404:
                 raise
+
+    def trash_dry_review(self, mid, source, approve, deny):
+        """Only this verified path may trash a dry-run message."""
+        if self.live or self.env.get("MODE", "dry-run") != "dry-run" or mid == source:
+            raise PermissionError("Invalid dry-run notice")
+        path = "messages/" + segment(mid)
+        try:
+            raw = self.gmail(path, params={"format": "raw"})
+            labels = set(raw["labelIds"])
+            if raw["id"] != mid or "SENT" not in labels:
+                raise PermissionError("Unverified review sender")
+            if "TRASH" in labels or "INBOX" not in labels:
+                return "already_out_of_inbox"
+            message = decode(raw)
+            if not (
+                message["subject"].startswith("[DRY RUN] ")
+                and approve
+                and deny
+                and approve != deny
+                and all(
+                    "token=" + token + "&" in message["html"]
+                    for token in (approve, deny)
+                )
+            ):
+                raise PermissionError("Unverified review content")
+            self._gmail_request(path + "/trash", "POST")
+            return "trashed"
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+            return "already_missing"
 
     def trash_message(self, mid):
         try:

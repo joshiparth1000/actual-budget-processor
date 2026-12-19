@@ -64,6 +64,11 @@ class Fake:
     def modify(self, *args, **kw):
         self.writes.append(args)
 
+    def trash_dry_review(self, mid, source, approve, deny):
+        assert mid != source
+        self.writes.append(mid)
+        return "trashed"
+
     def trash_message(self, tid):
         self.writes.append(tid)
 
@@ -138,7 +143,8 @@ def test_one_click(tmp_path, live, choice):
         assert s.api.writes.count("notice-1") == s.api.writes.count("notice-2") == 1
         assert s.api.writes[-1] == "abc"
     else:
-        assert not s.api.writes
+        assert s.api.writes == ["notice-1", "notice-2"]
+        assert not s.api.posts
         assert s.store.run("select verdict from prediction") == [{"verdict": "review"}]
 
 
@@ -824,3 +830,92 @@ def test_failed_search_does_not_block_saved_mail_or_scout(tmp_path, monkeypatch)
     assert not db.queued()
     assert db.run("select state from item") == [{"state": "completed"}]
     assert not api.writes
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "source",
+        "unsigned",
+        "missing_sent",
+        "wrong_subject",
+        "archived",
+        "trashed",
+        "wrong_id",
+    ],
+)
+def test_dry_cleanup_guard(tmp_path, case, monkeypatch):
+    s = build(tmp_path, False, [dict(TX, requires_review=True)])
+    msg = s.api.sent[0]
+    nonce = s.store.run("select nonce from notice")[0]["nonce"]
+    if case == "wrong_subject":
+        msg.replace_header("Subject", "Bank notification")
+    labels = ["INBOX", "SENT"]
+    if case == "missing_sent":
+        labels.remove("SENT")
+    if case == "archived":
+        labels.remove("INBOX")
+    if case == "trashed":
+        labels.append("TRASH")
+    raw = dict(
+        id="other" if case == "wrong_id" else "notice-1",
+        threadId="thread",
+        internalDate="0",
+        labelIds=labels,
+        raw=base64.urlsafe_b64encode(msg.as_bytes()).decode(),
+    )
+    api = Clients(dict(BUDGET_ID="test", MODE="dry-run"), None)
+    calls = []
+
+    def request(path, method, **kwargs):
+        calls.append((path, method))
+        return raw
+
+    monkeypatch.setattr(api, "_gmail_request", request)
+    with pytest.raises(PermissionError):
+        api.trash_message("abc")
+    args = (
+        "notice-1",
+        "notice-1" if case == "source" else "abc",
+        sign(KEY, nonce, "approved"),
+        sign(KEY, "different" if case == "unsigned" else nonce, "ignored"),
+    )
+    if case == "valid":
+        assert api.trash_dry_review(*args) == "trashed"
+        assert calls == [
+            ("messages/notice-1", "GET"),
+            ("messages/notice-1/trash", "POST"),
+        ]
+    else:
+        if case in {"archived", "trashed"}:
+            assert api.trash_dry_review(*args) == "already_out_of_inbox"
+        else:
+            with pytest.raises(PermissionError):
+                api.trash_dry_review(*args)
+        assert not any(method == "POST" for _, method in calls)
+
+
+def test_dry_cleanup_retry(tmp_path, monkeypatch):
+    s = build(tmp_path, False, [dict(TX, requires_review=True)])
+    original = s.api.trash_dry_review
+
+    def fail(*args):
+        raise httpx.ReadTimeout("retry")
+
+    monkeypatch.setattr(s.api, "trash_dry_review", fail)
+    s.reviews.cleanup()
+    assert not s.store.outstanding_notices()
+    decision(s)
+    assert len(s.store.outstanding_notices()) == 1
+    assert s.store.run("select decision,state from item") == [
+        {"decision": "approved", "state": "completed"}
+    ]
+    monkeypatch.setattr(s.api, "trash_dry_review", original)
+    s.poll()
+    s.poll()
+    assert (
+        s.api.writes == ["notice-1"]
+        and not s.api.posts
+        and not s.store.outstanding_notices()
+    )

@@ -9,8 +9,8 @@ Use one Python process, one replica and a persistent writable /data volume. The 
 | Setting | Meaning |
 |---|---|
 | SCHEDULER_ENABLED | Explicitly false in deployment.yaml while staging. Enabling starts the three scheduled jobs and requires full credentials. |
-| MODE | Defaults to dry-run. Only live enables Gmail label changes and individual message cleanup and Actual writes. Each mode opens a separate SQLite file. |
-| CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN | Gmail OAuth offline credentials for the source mailbox. Dry run needs read and send access. Live requires gmail.modify. Gmail must have the four existing activebudget labels. |
+| MODE | Defaults to dry-run. Only live changes bank alerts or writes to Actual. Dry-run cleanup is limited to its own review notices. Each mode opens a separate SQLite file. |
+| CLIENT_ID, CLIENT_SECRET, REFRESH_TOKEN | Gmail OAuth offline credentials for the source mailbox. Both modes require gmail.modify for message-level Trash. Gmail must have the four existing activebudget labels. |
 | ACTUAL_URL, BUDGET_ID | API root including /v1 (default http://actualbudget-api:5007/v1) and budget sync ID |
 | ACTUAL_HEADER, ACTUAL_KEY | Header name (default X-API-KEY) and complete value, including any prefix required by the server. Check against the deployed adapter. |
 | LITELLM_URL, LITELLM_KEY, MODEL | OpenAI-compatible base ending in /v1, bearer key and model (default nemotron-super) |
@@ -22,7 +22,7 @@ Route only GET /webhook/activebudget-review-confirm and POST /webhook/activebudg
 
 ## Dry run
 
-**Dry run sends real review requests and two-hour reminders.** Subjects start with [DRY RUN]. It records clicks only in dry-run.sqlite. It performs Gmail reads, OAuth refresh, LiteLLM inference and Actual reads. It never changes existing mail labels, trashes threads, imports or clears transactions. Run alongside n8n only in this mode. Two review emails for one alert are possible during comparison. Only the original n8n links affect the current budget.
+**Dry run sends real review requests and two-hour reminders.** Subjects start with [DRY RUN]. It records clicks only in dry-run.sqlite. It performs Gmail reads, OAuth refresh, LiteLLM inference and Actual reads. After approval or denial it moves its own verified review requests and reminders from Inbox to Trash by message ID. It checks the stored notice ID, Sent label, dry-run subject and both signed actions. Already archived messages stay archived. Failed cleanup retries on subsequent polls. It never changes source alerts, trashes threads, imports or clears transactions. Run alongside n8n only in this mode. Two review emails for one alert are possible during comparison. Only the original n8n links affect the current budget.
 
 The prediction table stores the initial verdict, timestamp, classification and reason or match ID. Join prediction.item to item.id for the original candidate, Gmail ID, index and eventual decision. Mail ingestion failures remain on mail.error. The audit table stores local processing events. No email bodies or credentials are intentionally logged. Keep records private.
 
@@ -47,7 +47,7 @@ Discovery and ingestion run together every five minutes. Live clicks enqueue dec
 
 Each batch shares reference data and merges overlapping account lookups, retaining the original three-day window on either side of each transaction. Writes invalidate cached results. The database tracks mode, decision, processing state, import outcome and cleanup separately. On first startup the service migrates its own SQLite records in place. Existing n8n decisions remain in n8n.
 
-Live cleanup trashes each resolved item's review messages and reminders by Gmail message ID. The source alert stays until all siblings resolve and notice cleanup succeeds. Failed cleanup retries without replaying verified imports. Dry-run decisions never trigger cleanup or Actual writes.
+Live cleanup trashes each resolved item's review messages and reminders by Gmail message ID. The source alert stays until all siblings resolve and notice cleanup succeeds. Failed cleanup retries without replaying verified imports. Dry-run decisions trigger only review message cleanup.
 
 Implementation differences include signed action-specific links, stricter date and index validation, retrying missing imports only, and per-item failure isolation. Multiple unresolved verification matches stop automatic completion. The AI prompt uses the exported system instructions and schema with an explicit untrusted-input instruction. Gmail MIME parsing and structured output enforcement may differ from n8n. Do not switch to live while the original writer is enabled.
 

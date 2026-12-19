@@ -188,6 +188,7 @@ class Service:
         # One-shot jobs select only decisions. The next poll also picks up failed or missed work.
         decisions_only = batch is None
         if decisions_only and not self.live:
+            self.reviews.cleanup()
             return
         batch = batch or Batch(self.api)
         rows = self.store.work(decisions_only)

@@ -77,13 +77,13 @@ def create(service, lifespan=None, wake=None):
         ):
             return HTMLResponse("Invalid or already recorded decision", 409)
 
-        if service.live and wake:
+        if wake:
             wake()
         result = "approved" if action == "approved" else "denied"
         message = (
             "Your decision is queued for processing. The bank alert stays until all decisions are complete."
             if service.live
-            else "Dry run only. No budget or inbox changes will be made."
+            else "Dry run only. Review emails will move to Trash. Your bank alert and budget stay unchanged."
         )
         return f"<h2>Review decision recorded</h2><p>Decision: {result}</p><p>{message}</p>"
 

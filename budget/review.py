@@ -8,6 +8,7 @@ import httpx
 from . import rules
 from .integrations.http import segment
 from .log import context, log, ref, traced_rows
+from .store import sign
 from .templates import render_review
 
 
@@ -87,16 +88,33 @@ class Reviews:
         )
 
     def cleanup(self):
-        if not self.live:
-            return
         for row in traced_rows(self.store.outstanding_notices(), "cleanup"):
             try:
-                self.api.trash_message(row["message"])
+                if self.live:
+                    self.api.trash_message(row["message"])
+                    result = "cleaned"
+                else:
+                    result = self.api.trash_dry_review(
+                        row["message"],
+                        row["mid"],
+                        sign(self.key, row["nonce"], "approved"),
+                        sign(self.key, row["nonce"], "ignored"),
+                    )
                 self.store.notice_clean(row["notice"])
-                log("review_message_cleaned", notice=row["notice"])
+                log("review_message_cleaned", notice=row["notice"], result=result)
             except Exception as exc:
-                self.store.cleanup_error(row["mid"], type(exc).__name__)
-                log("notice_cleanup_failed", error=type(exc).__name__)
+                if self.live:
+                    self.store.cleanup_error(row["mid"], type(exc).__name__)
+                log(
+                    "notice_cleanup_failed",
+                    notice=row["notice"],
+                    error=type(exc).__name__,
+                    status=exc.response.status_code
+                    if isinstance(exc, httpx.HTTPStatusError)
+                    else None,
+                )
+        if not self.live:
+            return
         for source in self.store.sources_to_clean():
             mid = source["mid"]
             with context(mail_ref=ref(mid), stage="cleanup"):
