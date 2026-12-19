@@ -5,18 +5,40 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
+
+
+def exception_fields(exc):
+    # Never serialize exception text, locals, credentials or full paths.
+    fields = dict(error=type(exc).__name__)
+    if getattr(exc, "errno", None) is not None:
+        fields["errno"] = exc.errno
+    tb = exc.__traceback__
+    if tb:
+        while tb.tb_next:
+            tb = tb.tb_next
+        code = tb.tb_frame.f_code
+        fields.update(
+            file=Path(code.co_filename).name, function=code.co_name, line=tb.tb_lineno
+        )
+    return fields
 
 
 class Formatter(logging.Formatter):
     def format(self, record):
+        fields = dict(getattr(record, "fields", {}))
+        if record.exc_info and record.exc_info[1]:
+            fields.update(exception_fields(record.exc_info[1]))
         return json.dumps(
             dict(
                 timestamp=datetime.fromtimestamp(record.created, UTC).isoformat(),
                 level=record.levelname,
                 component=record.name,
-                event=getattr(record, "event", "runtime"),
-                **getattr(record, "fields", {}),
+                event=getattr(
+                    record, "event", "runtime_failed" if record.exc_info else "runtime"
+                ),
+                **fields,
             )
         )
 

@@ -82,19 +82,27 @@ class Service:
     def poll(self):
         self.discover()
         batch = Batch(self.api)
-        for mid in self.api.search(CONTRACT["queued"] + " label:activebudget/queued"):
-            log("queued_message_found", mail_ref=ref(mid))
-            self.store.enqueue(mid)
+        try:
+            queued = self.api.search(CONTRACT["queued"] + " label:activebudget/queued")
+            for mid in queued:
+                log("queued_message_found", mail_ref=ref(mid))
+                self.store.enqueue(mid)
+        except Exception as exc:
+            log("queue_search_failed", error=error_name(exc))
         for row in self.store.queued():
             with context(mail_ref=ref(row["mid"])):
                 self.ingest_mail(row["mid"], batch)
         self.process(batch)
         if self.learner:
-            try:
-                self.learner.reconcile()
-                self.learner.scout()
-            except Exception as exc:
-                log("pattern_check_failed", error=error_name(exc))
+            for check in (self.learner.reconcile, self.learner.scout):
+                try:
+                    check()
+                except Exception as exc:
+                    log(
+                        "pattern_check_failed",
+                        stage=check.__name__,
+                        error=error_name(exc),
+                    )
 
     def ingest_mail(self, mid, batch):
         start = time.monotonic()

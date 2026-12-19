@@ -81,3 +81,7 @@ JSON events include pattern_discovered, pattern_comparison, pattern_validation, 
 ## Extraction recovery
 
 Dry-run parsing runs before extraction and logs pattern_parsed with the candidate count. Only validated purchases meeting the existing direct-processing criteria may skip model checks. The primary MODEL defaults to nemotron-super with a 90-second HTTP timeout. On failure or invalid output the processor tries FALLBACK_MODEL once (gemini-flash-lite, 60 seconds) through the same LiteLLM key. Both routes must be allowed on that key. An empty fallback or the same alias disables the second attempt. These are HTTP operation timeouts, not a deadline for the entire poll. If both models fail the message stays queued. Pattern updates commit before the trace handler writes to SQLite.
+
+## Process lifecycle
+
+The single server process handles SIGTERM and SIGINT directly. It waits for scheduler shutdown, closes the trace handler and HTTP client, then exits without replaying the signal. A graceful exit emits shutdown_started and shutdown_complete. Failures use startup_failed, runtime_failed or shutdown_failed with the exception type, source file, function, line and errno when available. The JSON formatter omits raw exception messages and local variables.

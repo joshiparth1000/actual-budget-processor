@@ -1,14 +1,16 @@
 import logging
 import os
-from contextlib import asynccontextmanager
+import signal
+from contextlib import ExitStack, asynccontextmanager, contextmanager
+from threading import current_thread, main_thread
 
 import httpx
 import uvicorn
 
 from .clients import Clients
 from .config import validate
-from .log import Formatter, TraceHandler, configure, log
-from .processor import Service, error_name
+from .log import Formatter, TraceHandler, configure, exception_fields, log
+from .processor import Service
 from .scheduler import configure_jobs
 from .store import Store
 from .web import create
@@ -19,41 +21,108 @@ def make_app(env):
     mode, enabled = config.mode, config.enabled
     store = Store(config.directory / (mode + ".sqlite"), mode)
     http = httpx.Client(timeout=30, trust_env=False)
-    service = Service(store, Clients(env, http), config.key)
-    scheduler, wake = configure_jobs(service, mode)
+    try:
+        service = Service(store, Clients(env, http), config.key)
+        scheduler, wake = configure_jobs(service, mode)
+    except Exception:
+        http.close()
+        raise
 
     @asynccontextmanager
     async def lifespan(app):
-        sink = TraceHandler(store)
-        sink.setFormatter(Formatter())
-        logger = logging.getLogger("processor")
-        logger.addHandler(sink)
-        if enabled:
-            scheduler.start()
-        log("started", mode=mode, scheduler=enabled)
+        phase = "startup"
         try:
-            yield
-        finally:
-            if enabled:
-                scheduler.shutdown(wait=True)
-            logger.removeHandler(sink)
-            sink.close()
-            http.close()
+            with ExitStack() as cleanup:
+                cleanup.callback(http.close)
+                sink = TraceHandler(store)
+                cleanup.callback(sink.close)
+                sink.setFormatter(Formatter())
+                logger = logging.getLogger("processor")
+                logger.addHandler(sink)
+                cleanup.callback(logger.removeHandler, sink)
+                if enabled:
+                    scheduler.start()
+                    cleanup.callback(scheduler.shutdown, wait=True)
+                log("started", mode=mode, scheduler=enabled)
+                phase = "runtime"
+                yield
+                phase = "shutdown"
+        except Exception as exc:
+            # ASGI reports lifespan failures to Uvicorn without propagating them to run().
+            app.state.lifecycle_failed = True
+            log(phase + "_failed", **exception_fields(exc))
+            raise
 
     return create(service, lifespan, wake if enabled else None)
+
+
+class ProcessorServer(uvicorn.Server):
+    phase = "startup"
+
+    @contextmanager
+    def capture_signals(self):
+        # This process owns its lifecycle. Uvicorn's default signal replay after
+        # cleanup is denied by the cluster's container security profile.
+        if current_thread() is not main_thread():
+            yield
+            return
+        previous = {}
+        try:
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                previous[sig] = signal.signal(sig, self.handle_exit)
+            yield
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+    async def main_loop(self):
+        self.phase = "runtime"
+        await super().main_loop()
+
+    async def shutdown(self, sockets=None):
+        self.phase = "shutdown"
+        log("shutdown_started")
+        await super().shutdown(sockets=sockets)
+
+
+def run(env, *, port=8080):
+    server = None
+    try:
+        app = make_app(env)
+        server = ProcessorServer(
+            uvicorn.Config(
+                app,
+                host="0.0.0.0",
+                port=port,
+                lifespan="on",
+                log_config=None,
+                access_log=False,
+            )
+        )
+        server.run()
+        if getattr(app.state, "lifecycle_failed", False):
+            return 1
+        if not server.started:
+            log("startup_failed", error="ServerNotStarted")
+            return 1
+        log("shutdown_complete")
+        return 0
+    except (Exception, SystemExit) as exc:
+        if (
+            isinstance(exc, SystemExit)
+            and server
+            and getattr(app.state, "lifecycle_failed", False)
+        ):
+            return 1
+        phase = server.phase if server else "startup"
+        cause = (
+            exc.__context__ if isinstance(exc, SystemExit) and exc.__context__ else exc
+        )
+        log(phase + "_failed", **exception_fields(cause))
+        return 1
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     configure()
-    try:
-        uvicorn.run(
-            make_app(os.environ),
-            host="0.0.0.0",
-            port=8080,
-            log_config=None,
-            access_log=False,
-        )
-    except Exception as exc:
-        log("startup_failed", error=error_name(exc))
-        raise SystemExit(1) from None
+    raise SystemExit(run(os.environ))

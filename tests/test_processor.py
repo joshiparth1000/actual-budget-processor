@@ -804,3 +804,23 @@ def test_parse_before_timeout_and_retry(tmp_path, caplog):
     s.poll()
     assert db.run("select count(*) as n from observation") == [{"n": 1}]
     assert not db.queued()
+
+
+def test_failed_search_does_not_block_saved_mail_or_scout(tmp_path, monkeypatch):
+    api = Fake(False, [TX])
+    db = Store(tmp_path / "dry.db")
+    db.enqueue("abc")
+    service = Service(db, api, KEY)
+
+    def unavailable(*args):
+        raise httpx.ReadTimeout("unavailable")
+
+    scanned = []
+    monkeypatch.setattr(api, "search", unavailable)
+    monkeypatch.setattr(service.learner, "reconcile", unavailable)
+    monkeypatch.setattr(service.learner, "scout", lambda: scanned.append(True))
+    service.poll()
+    assert scanned == [True]
+    assert not db.queued()
+    assert db.run("select state from item") == [{"state": "completed"}]
+    assert not api.writes

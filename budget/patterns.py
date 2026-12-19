@@ -85,22 +85,21 @@ PROPOSAL = {
 class Visible(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.skip = False
+        self.hidden = set()
         self.words = []
         self.tags = []
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag, _attrs):
         if tag in ("script", "style", "head"):
-            self.skip = True
+            self.hidden.add(tag)
         if tag in ("table", "th", "td", "tr"):
             self.tags.append(tag)
 
     def handle_endtag(self, tag):
-        if tag in ("script", "style", "head"):
-            self.skip = False
+        self.hidden.discard(tag)
 
     def handle_data(self, data):
-        if not self.skip:
+        if not self.hidden:
             self.words.append(data)
 
 

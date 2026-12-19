@@ -283,3 +283,12 @@ def test_trace_after_commit(tmp_path, caplog):
     assert not any(
         getattr(r, "event", None) == "trace_write_failed" for r in caplog.records
     )
+
+
+def test_nested_head_content_hidden():
+    m = dict(
+        mail(),
+        sender="alerts@info6.citi.com",
+        html="<head><style>hidden</style><title>Amount: $2.00</title></head><body>Amount: $3.45</body>",
+    )
+    assert identify(m)[3] == "Amount: $3.45"

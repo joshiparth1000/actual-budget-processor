@@ -221,21 +221,12 @@ class Learner:
         accounts = self.store.bindings(binding) if binding else set()
         if accounts and accounts != {txs[0].get("account")}:
             diff.append("account_conflict")
-        active = bool(old and old["status"] == "active" and not diff and accounts)
-        # Keep the model as an independent policy and review check even after promotion.
-        if active:
-            for tx, src in zip(txs, rows, strict=True):
-                tx.update(
-                    date=src["date"],
-                    amount_cents=src["amount_cents"],
-                    account=next(iter(accounts)),
-                )
         log(
             "pattern_comparison",
             pattern=key,
             kind=kind,
             bank=bank,
-            method="deterministic" if active else "model",
+            method="model",
             differences=diff,
             transactions=len(rows),
         )
