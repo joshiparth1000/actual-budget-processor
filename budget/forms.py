@@ -5,6 +5,7 @@ import json
 import secrets
 import time
 from contextlib import closing
+from datetime import datetime, timedelta
 from html import escape
 
 from fastapi import HTTPException
@@ -13,6 +14,7 @@ from fastapi.responses import HTMLResponse
 from . import actions
 from .log import log
 from .patterns import digest
+from .rules import ZONE
 
 
 def token_for(s, key):
@@ -40,12 +42,22 @@ def send(s, group, rows):
     s.store.run("update review_form set message_id=? where id=?", (sent["id"], key))
 
 
-def requeue(db, members):
+def monday_review(expires):
+    expired = datetime.fromtimestamp(expires, ZONE)
+    monday = expired.replace(hour=8, minute=15, second=0, microsecond=0) + timedelta(
+        days=(-expired.weekday()) % 7
+    )
+    if monday < expired:
+        monday += timedelta(days=7)
+    return monday.timestamp()
+
+
+def requeue(db, members, due=0):
     # Only untouched versions from this form can receive a fresh link.
     db.executemany(
-        """update proposal set version=version+1,issued=null
+        """update proposal set version=version+1,issued=null,due=?
         where id=? and version=? and kind=? and state='pending' and issued is not null""",
-        json.loads(members),
+        ((due, *member) for member in json.loads(members)),
     )
 
 
@@ -54,10 +66,15 @@ def expire(s):
         db.execute("begin immediate")
         now = time.time()
         for row in db.execute(
-            "select members from review_form where expires<=? and session is not null",
+            "select members,session,expires from review_form where expires<=?",
             (now,),
         ):
-            requeue(db, row[0])
+            members, session, expires = row
+            if session is not None:
+                requeue(db, members)
+            elif json.loads(members)[0][2] == "schedule":
+                # Version guards keep Gmail retries from rescheduling the same items.
+                requeue(db, members, monday_review(expires))
         db.execute(
             "delete from review_form where expires<=? and (session is not null or message_id is null)",
             (now,),

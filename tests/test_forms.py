@@ -1,10 +1,13 @@
 import re
+import time
+from datetime import datetime, timedelta
 
 from fastapi.testclient import TestClient
 from test_access import link
 from test_processor import build
 
-from budget import actions
+from budget import actions, forms
+from budget.rules import ZONE
 from budget.web import create
 
 SAVE = "/access/submit?review=1"
@@ -99,8 +102,6 @@ def test_abandoned_form(tmp_path):
 
 
 def test_unopened_expiry(tmp_path, monkeypatch):
-    import time
-
     s = build(tmp_path)
     for key in ("a", "b"):
         actions.offer(s.store, key, "schedule", dict(label=key))
@@ -126,7 +127,9 @@ def test_upgrade_retires_reusable_links(tmp_path):
     assert c.post("/access", data={"token": link(s)}).status_code == 200
 
 
-def test_cleanup_retry(tmp_path):
+def test_cleanup_retry(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 22, 12, tzinfo=ZONE).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
     s = build(tmp_path)
     for key in ("a", "b"):
         actions.offer(s.store, key, "schedule", dict(label=key))
@@ -142,7 +145,7 @@ def test_cleanup_retry(tmp_path):
     s.api.trash_expired_form = cleanup
     actions.deliver(s)
     assert not calls
-    s.store.run("update review_form set expires=0")
+    now += 86400
     for _ in range(3):
         actions.deliver(s)
     assert (
@@ -150,3 +153,41 @@ def test_cleanup_retry(tmp_path):
     )
     assert not s.store.run("select * from review_form")
     assert not s.store.run("select * from proposal where decision is not null")
+
+    assert len(s.api.sent) == 1
+    monday = datetime(2026, 12, 28, 8, 15, tzinfo=ZONE).timestamp()
+    assert s.store.run("select distinct version,due from proposal") == [
+        dict(version=2, due=monday)
+    ]
+    old = link(s)
+    now = monday - 1
+    actions.deliver(s)
+    assert len(s.api.sent) == 1
+    now = monday
+    actions.deliver(s)
+    actions.deliver(s)
+    assert len(s.api.sent) == 2 and link(s) != old
+    assert not s.api.writes
+
+
+def test_monday_cutoff():
+    monday = datetime(2026, 12, 28, 8, 15, tzinfo=ZONE)
+    assert forms.monday_review(monday.timestamp() - 1) == monday.timestamp()
+    assert (
+        forms.monday_review(monday.timestamp() + 1)
+        == (monday + timedelta(days=7)).timestamp()
+    )
+
+
+def test_weekly_retry_only_pending_schedule_members(tmp_path):
+    s = build(tmp_path)
+    for key, kind in zip(
+        "abcd", ["schedule", "schedule", "missing", "missing"], strict=True
+    ):
+        actions.offer(s.store, key, kind, dict(label=key))
+    actions.deliver(s)
+    s.api.trash_expired_form = lambda *args: "trashed"
+    s.store.run("update proposal set state='ignored' where id='a'")
+    s.store.run("update review_form set expires=0")
+    forms.expire(s)
+    assert s.store.run("select id from proposal where issued is null") == [dict(id="b")]
