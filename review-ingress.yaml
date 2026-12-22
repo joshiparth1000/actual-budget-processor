@@ -7,22 +7,31 @@ spec:
   ingressClassName: traefik
   rules:
     - host: budget-review.pajos.us
-      http: &reviewRoutes
+      http:
         paths:
-          - path: /webhook/activebudget-review-confirm
+          - &confirm
+            path: /webhook/activebudget-review-confirm
             pathType: Exact
             backend:
               service:
                 name: actual-budget-processor
                 port:
                   number: 80
-          - path: /webhook/activebudget-review-decision
+          - &decision
+            path: /webhook/activebudget-review-decision
             pathType: Exact
             backend:
               service:
                 name: actual-budget-processor
                 port:
                   number: 80
+          - <<: *confirm
+            path: /upload
+          - <<: *confirm
+            path: /access
+          - <<: *confirm
+            path: /access/submit
     # Preserve previously issued links for clients without the Actual service worker.
     - host: budget.pajos.us
-      http: *reviewRoutes
+      http:
+        paths: [*confirm, *decision]

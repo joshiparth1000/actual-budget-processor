@@ -23,7 +23,7 @@ def make_app(env):
     http = httpx.Client(timeout=30, trust_env=False)
     try:
         service = Service(store, Clients(env, http), config.key)
-        scheduler, wake = configure_jobs(service, mode)
+        scheduler, queue = configure_jobs(service)
     except Exception:
         http.close()
         raise
@@ -43,6 +43,8 @@ def make_app(env):
                 if enabled:
                     scheduler.start()
                     cleanup.callback(scheduler.shutdown, wait=True)
+                    cleanup.callback(queue.close)
+                    queue.start()
                 log("started", mode=mode, scheduler=enabled)
                 phase = "runtime"
                 yield
@@ -53,7 +55,12 @@ def make_app(env):
             log(phase + "_failed", **exception_fields(exc))
             raise
 
-    return create(service, lifespan, wake if enabled else None)
+    app = create(
+        service, lifespan, (lambda: queue.put("decision")) if enabled else None
+    )
+    if enabled:
+        app.state.workers = queue
+    return app
 
 
 class ProcessorServer(uvicorn.Server):

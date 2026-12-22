@@ -48,7 +48,8 @@ spec:
             - name: http
               containerPort: 8080
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /readyz
               port: http
           securityContext:
             allowPrivilegeEscalation: false
@@ -84,11 +85,16 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
+  annotations:
+    k8s.grafana.com/scrape: "true"
+    k8s.grafana.com/metrics.path: "/metrics"
+    k8s.grafana.com/metrics.portName: "http"
   namespace: automation
   name: actual-budget-processor
 spec:
   selector:
     app: actual-budget-processor
   ports:
-    - port: 80
+    - name: http
+      port: 80
       targetPort: http

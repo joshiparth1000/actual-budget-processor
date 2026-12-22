@@ -4,6 +4,7 @@ from datetime import datetime
 from email import policy
 from email.parser import BytesParser
 from email.utils import parsedate_to_datetime
+from threading import Lock
 
 import httpx
 
@@ -44,6 +45,7 @@ class Gmail(Transport):
         super().__init__(env, http)
         self.expires = 0
         self.labels = {}
+        self.refresh_lock = Lock()
 
     def gmail(self, path, method="GET", **kw):
         if (
@@ -56,7 +58,7 @@ class Gmail(Transport):
             raise PermissionError("dry run")
         return self._gmail_request(path, method, **kw)
 
-    def _gmail_request(self, path, method, **kw):
+    def _refresh(self):
         if time.monotonic() >= self.expires:
             result = self.request(
                 "POST",
@@ -69,16 +71,23 @@ class Gmail(Transport):
             )
             self.token = result["access_token"]
             self.expires = time.monotonic() + result["expires_in"] - 90
+
+    def _gmail_request(self, path, method, **kw):
+        with self.refresh_lock:
+            self._refresh()
+            token = self.token
         try:
             return self.request(
                 method,
                 GMAIL + path,
-                headers={"Authorization": "Bearer " + self.token},
+                headers={"Authorization": "Bearer " + token},
                 **kw,
             )
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 401:
-                self.expires = 0
+                with self.refresh_lock:
+                    if token == self.token:
+                        self.expires = 0
             raise
 
     def search(self, query):

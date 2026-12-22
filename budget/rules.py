@@ -99,6 +99,18 @@ def prepare(mail, output, refs):
         t = dict(
             raw, index=i, merchant=(raw["merchant"] or "").strip(), import_cleared=True
         )
+        # Only policy code and explicit reviewer input may populate these fields.
+        for key in (
+            "scope",
+            "exempt",
+            "remember",
+            "user_notes",
+            "imported_payee",
+            "auto_clear_on",
+            "category_label",
+            "category_source",
+        ):
+            t.pop(key, None)
         if t["category"] not in {
             c["id"] for c in refs["categories"] if not c.get("hidden")
         }:
@@ -282,6 +294,7 @@ def due(x, today):
             for k in (
                 "cleared",
                 "reconciled",
+                "locked",
                 "tombstone",
                 "error",
                 "is_parent",

@@ -6,7 +6,7 @@ from itertools import groupby
 
 import httpx
 
-from . import rules
+from . import policy, rules
 from .batch import Batch
 from .integrations.http import segment
 from .integrations.litellm import CONTRACT
@@ -41,7 +41,7 @@ def body(group):
 class Service:
     def __init__(self, store, api, key):
         self.store = store
-        self.learner = None if api.live else Learner(store, api)
+        self.learner = Learner(store, api)
         self.reviews = Reviews(store, api, key)
         self.api = api
         self.live = api.live
@@ -55,6 +55,7 @@ class Service:
         log("item_failure", **identity(row), state=row["state"], error=name)
 
     def discover(self):
+        ok = True
         for bank, query in zip(
             ("wells_fargo", "citi", "chase", "capital_one"),
             CONTRACT["queries"],
@@ -67,6 +68,7 @@ class Service:
                     log("discovered", mail_ref=ref(mid), bank=bank)
                     self.store.enqueue(mid)
             except Exception as e:
+                ok = False
                 log("discovery_failure", bank=bank, error=error_name(e))
         if self.live:
             for row in self.store.queued():
@@ -79,9 +81,10 @@ class Service:
                         error=error_name(e),
                     )
 
-    def poll(self):
-        self.discover()
-        batch = Batch(self.api)
+        return ok
+
+    def discover_all(self):
+        ok = self.discover()
         try:
             queued = self.api.search(CONTRACT["queued"] + " label:activebudget/queued")
             for mid in queued:
@@ -89,20 +92,21 @@ class Service:
                 self.store.enqueue(mid)
         except Exception as exc:
             log("queue_search_failed", error=error_name(exc))
+            return False
+        return ok
+
+    def poll(self):
+        self.discover_all()
+        batch = Batch(self.api)
         for row in self.store.queued():
             with context(mail_ref=ref(row["mid"])):
                 self.ingest_mail(row["mid"], batch)
         self.process(batch)
-        if self.learner:
-            for check in (self.learner.reconcile, self.learner.scout):
-                try:
-                    check()
-                except Exception as exc:
-                    log(
-                        "pattern_check_failed",
-                        stage=check.__name__,
-                        error=error_name(exc),
-                    )
+        for check in (self.learner.reconcile, self.learner.scout):
+            try:
+                check()
+            except Exception as exc:
+                log("pattern_check_failed", stage=check.__name__, error=error_name(exc))
 
     def ingest_mail(self, mid, batch):
         start = time.monotonic()
@@ -127,13 +131,12 @@ class Service:
             )
             stage = "extract"
             parsed = direct = None
-            if self.learner:
-                try:
-                    parsed = self.learner.prepare(mail)
-                    if parsed:
-                        direct = self.learner.direct(parsed, refs)
-                except Exception as exc:
-                    log("pattern_fallback", error=error_name(exc))
+            try:
+                parsed = self.learner.prepare(mail)
+                if parsed:
+                    direct = self.learner.direct(parsed, refs)
+            except Exception as exc:
+                log("pattern_fallback", error=error_name(exc))
             output, observation = direct or (self.api.extract(mail, refs), None)
             if parsed and not direct:
                 try:
@@ -142,6 +145,10 @@ class Service:
                     log("pattern_fallback", error=error_name(exc))
             stage = "policy"
             rows = rules.prepare(mail, output, refs)
+            policy.enrich(self.store, parsed, observation, rows, refs)
+            for candidate in rows:
+                if candidate["state"] != "skipped":
+                    policy.category(candidate, refs, self.api)
             stage = "save"
             self.store.save(mail, rows, observation)
             log("candidates_saved", count=len(rows), duration_ms=elapsed(start))
@@ -184,11 +191,12 @@ class Service:
             except Exception as exc:
                 self.fail(row, exc)
 
-    def process(self, batch=None):
+    def process(self, batch=None, *, effects=True):
         # One-shot jobs select only decisions. The next poll also picks up failed or missed work.
         decisions_only = batch is None
         if decisions_only and not self.live:
-            self.reviews.cleanup()
+            if effects:
+                self.reviews.cleanup()
             return
         batch = batch or Batch(self.api)
         rows = self.store.work(decisions_only)
@@ -197,8 +205,9 @@ class Service:
         batch.plan(rows)
         for _, items in groupby(rows, key=lambda row: row["mid"]):
             self.process_mail(items, batch)
-        self.notify(initial=True)
-        self.reviews.cleanup()
+        if effects:
+            self.notify(initial=True)
+            self.reviews.cleanup()
 
     def route(self, row, batch):
         t = row["t"]
@@ -239,7 +248,18 @@ class Service:
                 until=rules.shift(t["date"], 3),
                 duration_ms=elapsed(start),
             )
-            verdict, detail = rules.match(t, row["mid"], existing, refs, approved)
+            if any(
+                x.get("imported_id") == t["imported_id"]
+                and not x.get("tombstone")
+                and (x.get("amount") != t["amount_cents"] or x.get("date") != t["date"])
+                for x in existing
+            ):
+                verdict, detail = (
+                    "review",
+                    "Existing transaction has conflicting financial fields",
+                )
+            else:
+                verdict, detail = rules.match(t, row["mid"], existing, refs, approved)
         reason = {
             "review": detail,
             "matched": "existing_match",
@@ -251,6 +271,7 @@ class Service:
         if verdict == "review":
             if approved:
                 raise ValueError("Unresolved collision")
+            self.store.run("delete from exemption where scope=?", (t.get("scope"),))
             self.store.transition(row, State.REVIEW, detail)
         elif verdict == "matched":
             self.store.transition(
@@ -323,7 +344,11 @@ class Service:
                     attempt=attempt,
                     retry=not hits and attempt < 3,
                 )
-                if len(hits) == 1:
+                if not hits and any(
+                    x.get("imported_id") == t["imported_id"] for x in saved
+                ):
+                    self.fail(row, ValueError("Conflicting imported transaction"))
+                elif len(hits) == 1:
                     tid = hits[0]["id"]
                     kind = (
                         "created"
@@ -368,7 +393,7 @@ class Service:
                             self.api.actual(
                                 "/transactions/" + segment(x["id"]),
                                 "PATCH",
-                                json={"cleared": True},
+                                json={"transaction": {"cleared": True}},
                             )
                         log(
                             "cleared" if self.live else "would_clear",

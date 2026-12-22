@@ -1,0 +1,484 @@
+{
+  "uid": "actual-budget-processor",
+  "title": "Actual Budget processor",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Mode \u00b7 0 dry run / 1 live",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_live"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Pending reviews",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_reviews_pending"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Processing events",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(budget_processor_events_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Mail cleanup delay (seconds)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_cleanup_age_seconds"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Remembered merchants",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_exemptions"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Service calls",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 16,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(budget_processor_requests_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Model time (seconds)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(budget_processor_model_seconds_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Prompt tokens",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 24,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(budget_processor_prompt_tokens_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Completion tokens",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(budget_processor_completion_tokens_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Active templates",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 32,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_patterns_active"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Suspended templates",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_patterns_suspended"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Pending reconciliation",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 40,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_awaiting_evidence"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "Fields awaiting validation after a discrepancy",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_suspended_fields"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Statement and schedule approvals",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 48,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_queued_decisions"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "title": "Failed extractions",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_failed_jobs"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "title": "SQLite failures",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 56,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "increase(budget_processor_sqlite_errors_total[15m])"
+        }
+      ]
+    },
+    {
+      "id": 17,
+      "title": "Jobs queued",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_queue_depth"
+        }
+      ]
+    },
+    {
+      "id": 18,
+      "title": "Oldest work (seconds)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 64,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_queue_age_seconds"
+        }
+      ]
+    },
+    {
+      "id": 19,
+      "title": "Repeated retries",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 72,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_retrying"
+        }
+      ]
+    },
+    {
+      "id": 20,
+      "title": "Approval delay (seconds)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 72,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_approval_age_seconds"
+        }
+      ]
+    },
+    {
+      "id": 21,
+      "title": "PVC usage (%)",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 80,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100*(1-kubelet_volume_stats_available_bytes{persistentvolumeclaim=\"actual-budget-processor\"}/kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=\"actual-budget-processor\"})"
+        }
+      ]
+    },
+    {
+      "id": 22,
+      "title": "Processor logs",
+      "type": "logs",
+      "datasource": {
+        "type": "loki",
+        "uid": "${logs}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 80,
+        "w": 12,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{namespace=\"automation\",pod=~\"actual-budget-processor-.+\"} | json"
+        }
+      ]
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "metrics",
+        "type": "datasource",
+        "query": "prometheus"
+      },
+      {
+        "name": "logs",
+        "type": "datasource",
+        "query": "loki"
+      }
+    ]
+  }
+}

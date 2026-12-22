@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
+from .metrics import metrics
+
 
 def exception_fields(exc):
     # Never serialize exception text, locals, credentials or full paths.
@@ -55,6 +57,7 @@ def log(event, **fields):
     fields = {**(_context.get() or {}), **fields}
     if "error" in fields and _stats.get() is not None:
         _stats.get()["errors"] += 1
+    metrics.record(event, fields)
     logging.getLogger("processor").log(
         logging.ERROR if "error" in fields else logging.INFO,
         event,

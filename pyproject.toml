@@ -2,7 +2,16 @@
 name = "actual-budget-processor"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2", "fastapi", "uvicorn", "httpx", "jsonschema", "apscheduler>=3.10,<4", "tzdata"]
+dependencies = [
+    "pydantic>=2",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "jsonschema",
+    "apscheduler>=3.10,<4",
+    "tzdata",
+    "python-multipart>=0.0.37",
+]
 
 [dependency-groups]
 dev = ["pytest", "ruff", "pytest-cov", "vulture"]

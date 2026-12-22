@@ -24,17 +24,37 @@ def render_review(row, t, reason, evidence, nonce, key, origin, live):
         if live
         else "<b>Dry run. Your decision is recorded only in the simulation.</b>"
     )
-    if not reminder:
-        content += (
-            f"<p>Assistant recommendation (history-based): {html.escape(evidence)}</p>"
-        )
-    else:
+    content += (
+        f"<p>Assistant recommendation (history-based): {html.escape(evidence)}</p>"
+    )
+    if reminder:
         content += "<p>This is a reminder for a bank alert transaction still waiting for your review.</p>"
     content += f"<p>Reason: {html.escape(str(reason))}</p><pre>{html.escape(summary(t))} {html.escape(t['imported_id'])}</pre>"
-    for action, label, color in [
+    if t.get("category_label"):
+        content += (
+            "<p>"
+            + html.escape(t["category_source"] + ": " + t["category_label"])
+            + "</p>"
+        )
+    actions = [
         ("approved", "Approve", "#166534"),
         ("ignored", "Deny", "#991b1b"),
-    ]:
+    ]
+    if t.get("remember") and not row.get("reason"):
+        actions.append(("remember", "Approve &amp; Remember", "#166534"))
+    if "duplicate" in str(reason).lower():
+        actions.append(("duplicate", "Mark duplicate", "#991b1b"))
+    actions.extend(
+        (k, label, "#334155")
+        for k, label in [
+            ("day", "24 hours"),
+            ("two_days", "48 hours"),
+            ("week", "7 days"),
+        ]
+    )
+    if t.get("statement_enabled"):
+        actions.append(("statement", "Until reconciliation", "#334155"))
+    for action, label, color in actions:
         token = sign(key, nonce, action)
         url = (
             origin.rstrip("/")
@@ -44,4 +64,8 @@ def render_review(row, t, reason, evidence, nonce, key, origin, live):
             + action
         )
         content += f'<a href="{url}" style="display:inline-block;background:{color};padding:12px;color:white">{label}</a> '
-    return title, content + "<p>One click records this decision.</p>"
+    return (
+        title,
+        content
+        + "<p>One click records this decision. Review links expire in seven days.</p>",
+    )

@@ -4,16 +4,30 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime
 
-from .learning import MIN_SAMPLES
+from .learning import field_scores
 from .log import identity, log, ref
 from .models import Cleanup, Decision, Outcome, State, Transaction
-from .rules import norm
+from .rules import ZONE, norm
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,state TEXT DEFAULT 'pending',version INTEGER DEFAULT 1,due REAL DEFAULT 0,issued REAL,decision TEXT,decided REAL,attempts INTEGER DEFAULT 0);
+CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
+CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS statement_file(account TEXT,hash TEXT,stamp REAL,PRIMARY KEY(account,hash));
+CREATE TABLE IF NOT EXISTS access(hash TEXT PRIMARY KEY,purpose TEXT,item INTEGER REFERENCES item(id),created REAL,expires REAL,session TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS exemption(scope TEXT PRIMARY KEY,stamp REAL);
+CREATE TABLE IF NOT EXISTS pause(item INTEGER PRIMARY KEY,until REAL,through INTEGER);
+CREATE TABLE IF NOT EXISTS failed_job(id INTEGER PRIMARY KEY,kind TEXT,target TEXT,lane TEXT,stamp REAL,error TEXT,UNIQUE(kind,target));
+CREATE TABLE IF NOT EXISTS work(kind TEXT,target TEXT,lane TEXT,created REAL,due REAL,owner TEXT,lease REAL,attempt INTEGER DEFAULT 0,again INTEGER DEFAULT 0,PRIMARY KEY(kind,target));
+CREATE INDEX IF NOT EXISTS work_due ON work(lane,due);
+
 CREATE TABLE IF NOT EXISTS layout_sample(mail_ref TEXT PRIMARY KEY,bank TEXT,kind TEXT,fingerprint TEXT,candidates INTEGER,stamp REAL);
 CREATE TABLE IF NOT EXISTS pattern_scan(id INTEGER PRIMARY KEY,stamp REAL);
 
+CREATE TABLE IF NOT EXISTS reliability(fingerprint TEXT,field TEXT,confirmed INTEGER,failures INTEGER,active INTEGER,PRIMARY KEY(fingerprint,field));
+CREATE TABLE IF NOT EXISTS validation_retry(mid TEXT PRIMARY KEY,attempts INTEGER,next_check REAL);
 CREATE TABLE IF NOT EXISTS pattern(fingerprint TEXT PRIMARY KEY,bank TEXT,kind TEXT,rule TEXT,status TEXT,first_seen REAL,last_seen REAL,observations INTEGER,verified INTEGER,failures INTEGER);
 CREATE TABLE IF NOT EXISTS observation(mid TEXT PRIMARY KEY REFERENCES mail(mid),fingerprint TEXT REFERENCES pattern(fingerprint),binding TEXT,policy TEXT,method TEXT,differences TEXT,external TEXT,created REAL,checked REAL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS observation_pattern ON observation(fingerprint);
@@ -27,6 +41,7 @@ CREATE TABLE IF NOT EXISTS item(
  id INTEGER PRIMARY KEY, mid TEXT NOT NULL REFERENCES mail(mid), idx INTEGER NOT NULL,
  payload TEXT NOT NULL, state TEXT NOT NULL, account TEXT, merchant TEXT, decision TEXT, decided REAL,
  processed REAL, evidence TEXT, error TEXT, UNIQUE(mid,idx));
+CREATE TABLE IF NOT EXISTS recipient(nonce TEXT PRIMARY KEY,address_hash TEXT);
 CREATE TABLE IF NOT EXISTS notice(
  id INTEGER PRIMARY KEY,item INTEGER NOT NULL REFERENCES item(id),nonce TEXT UNIQUE NOT NULL,
  created REAL NOT NULL,sent REAL,mid TEXT,thread TEXT);
@@ -72,6 +87,25 @@ class Store:
             "select 1 from item where mode<>? limit 1", (self.mode,)
         ).fetchone():
             raise ValueError("Database mode mismatch")
+        db.execute(
+            "create table if not exists processor_identity(singleton integer primary key check(singleton=1),mode text not null)"
+        )
+        db.execute("insert or ignore into processor_identity values(1,?)", (self.mode,))
+        if (
+            db.execute(
+                "select mode from processor_identity where singleton=1"
+            ).fetchone()[0]
+            != self.mode
+        ):
+            raise ValueError("Database mode mismatch")
+        db.execute("create table if not exists link_epoch(legacy integer)")
+        db.execute(
+            "insert into link_epoch select coalesce((select max(id) from notice),0) where not exists(select 1 from link_epoch)"
+        )
+        if db.execute("pragma user_version").fetchone()[0] == 1:
+            for row in db.execute("select fingerprint from pattern").fetchall():
+                self.refresh_pattern(db, row[0])
+            db.execute("pragma user_version=2")
         db.commit()
 
     def enqueue(self, mid):
@@ -165,7 +199,7 @@ class Store:
     def outstanding_notices(self):
         return self.run("""select i.id,i.mid,i.idx,n.id notice,n.mid message,n.nonce from notice n join item i on i.id=n.item
         where n.cleaned is null and n.mid is not null and n.sent is not null
-          and ((i.mode='live' and i.state='verified') or
+          and ((i.mode='live' and i.state in ('verified','completed')) or
                (i.mode='dry-run' and i.state='completed' and i.decision in ('approved','ignored') and i.decided is not null))
           order by n.id""")
 
@@ -238,7 +272,7 @@ class Store:
             row["account"]
             for row in self.run(
                 """select distinct account from observation join item using(mid)
-        where binding=? and external='[]'""",
+        where binding=? and external='[]' and not exists(select 1 from json_each(differences) where value not like '%.merchant')""",
                 (binding,),
             )
         }
@@ -248,7 +282,8 @@ class Store:
             json.loads(r["payload"])
             for r in self.run(
                 """select payload from observation join item using(mid)
-            where fingerprint=? and binding=? and policy=? and method='model' and external='[]' and differences='[]'""",
+            where fingerprint=? and binding=? and policy=? and method='model' and external='[]' and
+              not exists(select 1 from json_each(differences) where value not like '%.merchant')""",
                 (key, binding, policy),
             )
         ]
@@ -256,37 +291,80 @@ class Store:
     def unverified(self, now):
         return self.run(
             """select o.mid,i.payload from observation o join item i using(mid)
-          where external is null and differences='[]' and checked<? and created>?
-          order by o.mid,i.idx""",
-            (now - 900, now - 30 * 86400),
+            left join validation_retry v on v.mid=o.mid
+            where o.created>? and coalesce(v.next_check,0)<=?
+            and not exists(select 1 from item j where j.mid=o.mid and j.decision='ignored')
+            and not exists(select 1 from audit a join item j on j.id=a.item where j.mid=o.mid and a.event='edited')
+            and o.differences not like '%layout%' and o.differences not like '%account_unresolved%'
+            order by o.mid,i.idx""",
+            (now - 30 * 86400, now),
         )
 
     def verify_pattern(self, mid, diff):
         with closing(self.connect()) as db, db:
-            row = db.execute(
-                "update observation set external=?,checked=? where mid=? and external is null returning fingerprint",
-                (None if diff is None else json.dumps(diff), time.time(), mid),
+            db.execute("begin immediate")
+            old = db.execute(
+                "select external,fingerprint from observation where mid=?", (mid,)
             ).fetchone()
-            if row and diff is not None:
-                validation = self.refresh_pattern(db, row[0])
+            if not old:
+                return
+            if diff is None:
+                db.execute(
+                    """insert into validation_retry values(?,1,unixepoch()+900)
+                  on conflict(mid) do update set attempts=attempts+1,next_check=unixepoch()+min(86400,900*(1<<min(attempts,7)))""",
+                    (mid,),
+                )
+                return
+            db.execute(
+                "insert or replace into validation_retry values(?,0,unixepoch()+86400)",
+                (mid,),
+            )
+            if old["external"] == json.dumps(diff):
+                return
+            if diff:
+                db.execute(
+                    "delete from exemption where scope in (select json_extract(payload,'$.scope') from item where mid=?)",
+                    (mid,),
+                )
+            row = db.execute(
+                "update observation set external=?,checked=? where mid=? returning fingerprint",
+                (json.dumps(diff), time.time(), mid),
+            ).fetchone()
+            validation = self.refresh_pattern(db, row[0])
         # TraceHandler writes through a separate SQLite connection.
-        if row and diff is not None:
-            log("pattern_writer_comparison", pattern=row[0], differences=diff)
-            log("pattern_validation", **validation)
+        log("pattern_writer_comparison", pattern=row[0], differences=diff)
+        log("pattern_validation", **validation)
 
     def refresh_pattern(self, db, key):
-        total, verified, bad = db.execute(
-            """select count(*),count(*) filter(where external='[]'),
-           count(*) filter(where differences!='[]' or external!='[]') from observation where fingerprint=?""",
+        kind = db.execute(
+            "select kind from pattern where fingerprint=?", (key,)
+        ).fetchone()[0]
+        observations = db.execute(
+            """select differences,external,method,(select count(*) from item i where i.mid=o.mid) n
+            from observation o where fingerprint=? order by created desc,rowid desc limit 250""",
             (key,),
-        ).fetchone()
+        ).fetchall()
+        scores = field_scores(kind, reversed(observations))
+        db.executemany(
+            "insert or replace into reliability values(?,?,?,?,?)",
+            [
+                (key, f, x["confirmed"], x["failures"], x["active"])
+                for f, x in scores.items()
+            ],
+        )
+        total = db.execute(
+            "select count(*) from observation where fingerprint=?", (key,)
+        ).fetchone()[0]
+        critical = [score for field, score in scores.items() if field != "merchant"]
+        verified = min(x["confirmed"] for x in critical)
+        bad = max(x["failures"] for x in critical)
         status = (
             "disabled"
             if bad >= 2
             else "investigate"
             if bad
             else "active"
-            if verified >= MIN_SAMPLES
+            if all(x["active"] for x in critical)
             else "learning"
         )
         db.execute(
@@ -328,10 +406,10 @@ class Store:
                     ),
                 )
 
-            if observation and self.mode == "dry-run":
+            if observation:
                 key, bank, kind, rule, binding, diff, policy, method = observation
                 db.execute(
-                    "insert or ignore into pattern(fingerprint,bank,kind,rule,first_seen) values(?,?,?,?,?)",
+                    "insert into pattern(fingerprint,bank,kind,rule,first_seen) values(?,?,?,?,?) on conflict(fingerprint) do update set rule=coalesce(pattern.rule,excluded.rule)",
                     (key, bank, kind, rule, time.time()),
                 )
                 db.execute(
@@ -339,7 +417,7 @@ class Store:
                     (mid, key, binding, diff, time.time(), policy, method),
                 )
                 validation = self.refresh_pattern(db, key)
-        if observation and self.mode == "dry-run":
+        if observation:
             log("pattern_validation", **validation)
 
     def transition(
@@ -364,7 +442,7 @@ class Store:
 
         log("state_changed", **identity(row), previous=row["state"], state=state)
 
-    def notice(self, item):
+    def notice(self, item, recipient=""):
         now = time.time()
         with closing(self.connect()) as db, db:
             db.execute("begin immediate")
@@ -375,28 +453,96 @@ class Store:
             last = db.execute(
                 "select * from notice where item=? order by id desc limit 1", (item,)
             ).fetchone()
-            if last and not last["sent"]:
-                return dict(last)
-            if last and last["sent"] > now - 7200:
+            pause = db.execute("select * from pause where item=?", (item,)).fetchone()
+            if pause and (pause["until"] is None or pause["until"] > now):
                 return
+            if last and not last["sent"]:
+                if not pause or last["id"] > pause["through"]:
+                    return dict(last)
+                last = None
+            if last:
+                if not 7 <= datetime.fromtimestamp(now, ZONE).hour < 22:
+                    return
+                first, count = db.execute(
+                    "select min(sent),count(*) from notice where item=? and sent is not null",
+                    (item,),
+                ).fetchone()
+                due = (
+                    first + [0, 7200, 21600, 86400][count]
+                    if count <= 3
+                    else last["sent"] + 86400
+                )
+                if not (pause and last["id"] <= pause["through"]) and now < max(
+                    due, last["sent"] + 7200
+                ):
+                    return
+            nonce = secrets.token_urlsafe(24)
+            if recipient:
+                db.execute("insert into recipient values(?,?)", (nonce, ref(recipient)))
             return dict(
                 db.execute(
                     "insert into notice(item,nonce,created) values(?,?,?) returning *",
-                    (item, secrets.token_urlsafe(24), now),
+                    (item, nonce, now),
                 ).fetchone()
             )
 
-    def decide(self, key, token):
+    def decide(self, key, token, recipient=None):
         try:
             nonce, action, _ = token.split(".")
-            if action not in Decision or not hmac.compare_digest(
-                sign(key, nonce, action), token
-            ):
+            if action not in (
+                *Decision,
+                *DEFER,
+                "duplicate",
+                "remember",
+            ) or not hmac.compare_digest(sign(key, nonce, action), token):
                 return False
         except (TypeError, ValueError):
             return False
         now = time.time()
         with closing(self.connect()) as db, db:
+            db.execute("begin immediate")
+            current = db.execute(
+                """select n.id,n.item,i.payload from notice n join item i on i.id=n.item
+              left join pause p on p.item=i.id where n.nonce=? and i.state='pending' and n.id>coalesce(p.through,0)
+              and (n.created>=? or n.id<= (select legacy from link_epoch))""",
+                (nonce, now - 7 * 86400),
+            ).fetchone()
+            if not current or (
+                recipient is not None
+                and db.execute(
+                    "select 1 from recipient where nonce=? and address_hash<>?",
+                    (nonce, ref(recipient)),
+                ).fetchone()
+            ):
+                return False
+            item = current["item"]
+            t = json.loads(current["payload"])
+            scope = t.get("scope")
+            if action == "remember" and (
+                not scope
+                or not t.get("remember")
+                or db.execute(
+                    "select 1 from item where json_extract(payload,'$.scope')=? and decision='ignored' and decided>?",
+                    (scope, now - 180 * 86400),
+                ).fetchone()
+            ):
+                return False
+            db.execute(
+                "insert into audit(item,stamp,event) values(?,?,?)", (item, now, action)
+            )
+            if action in DEFER:
+                db.execute(
+                    "insert or replace into pause values(?,?,(select max(id) from notice where item=?))",
+                    (item, now + DEFER[action] if DEFER[action] else None, item),
+                )
+                return True
+            if action == "remember":
+                db.execute("insert or replace into exemption values(?,?)", (scope, now))
+                action = "approved"
+            if action == "duplicate":
+                action = "ignored"
+            if action == "ignored":
+                db.execute("delete from exemption where scope=?", (scope,))
             row = db.execute(
                 """update item set state=?,decision=?,decided=?,outcome=? where state='pending' and id=(
    select item from notice n where nonce=?) returning id,mid,idx""",
@@ -411,6 +557,9 @@ class Store:
         if row:
             log("decision_recorded", decision=action, **identity(row))
         return bool(row)
+
+
+DEFER = {"day": 86400, "two_days": 172800, "week": 604800, "statement": None}
 
 
 def sign(key, nonce, action):

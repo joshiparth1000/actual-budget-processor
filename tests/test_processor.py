@@ -123,7 +123,11 @@ def decision(s, which=0):
 
 @pytest.mark.parametrize("live", [True, False])
 @pytest.mark.parametrize("choice", [0, 1])
-def test_one_click(tmp_path, live, choice):
+def test_one_click(tmp_path, live, choice, monkeypatch):
+    from datetime import datetime
+
+    noon = datetime(2026, 12, 22, 12, tzinfo=rules.ZONE).timestamp()
+    monkeypatch.setattr("budget.store.time.time", lambda: noon)
     s = build(tmp_path, live, [dict(TX, requires_review=True)])
     assert len(s.api.sent) == 1
     assert ("DRY RUN" in s.api.sent[0]["subject"]) != live
@@ -549,6 +553,7 @@ def test_app(tmp_path, monkeypatch):
     ]:
         with pytest.raises(ValueError):
             make_app(dict(env, **bad))
+    monkeypatch.setattr("budget.work.Queue.start", lambda self: None)
     jobs = []
     monkeypatch.setattr(
         BackgroundScheduler, "start", lambda self: jobs.extend(self.get_jobs())
@@ -577,6 +582,9 @@ def test_app(tmp_path, monkeypatch):
         "poll",
         "notify",
         "clear",
+        "renew",
+        "scan",
+        "maintenance",
     }
     assert all(str(job.trigger.timezone) == "America/Phoenix" for job in jobs)
 

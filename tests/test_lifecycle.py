@@ -90,6 +90,7 @@ raise SystemExit(main.run(os.environ,port=0))
 
 @pytest.mark.parametrize("stage", ["startup", "shutdown"])
 def test_lifespan_failure_nonzero(tmp_path, monkeypatch, stage, caplog):
+    monkeypatch.setattr("budget.work.Queue.start", lambda self: None)
     from budget.scheduler import BackgroundScheduler
 
     def fail(*args, **kwargs):

@@ -1,4 +1,4 @@
-"""Observe dry-run messages, verify against the production writer, and gate rules."""
+"""Validate individual parser fields against independent observations."""
 
 import json
 import re
@@ -10,7 +10,43 @@ from .log import context, log, ref
 from .patterns import BANKS, DAY, LABEL, PROPOSAL, USD, digest, identify, learned, parse
 from .rules import norm
 
-MIN_SAMPLES = 10
+FIELDS = ("count", "account", "date", "amount_cents", "merchant", "bank_reference")
+THRESHOLD = {
+    "credit": 8,
+    "refund": 8,
+    "payroll": 5,
+    "sent": 5,
+    "received": 5,
+    "mobile": 5,
+}
+
+
+def field_scores(kind, observations):
+    """Only model-checked, externally confirmed examples can promote a field."""
+    scores = {f: {"confirmed": 0, "failures": 0, "rows": 0} for f in FIELDS}
+    for obs in observations:
+        diff = json.loads(obs["differences"]) + json.loads(obs["external"] or "[]")
+        failures = {k.split(".")[-1] for k in diff}
+        if failures & {"layout", "count", "index"}:
+            failures.update(FIELDS)
+        if any(k.startswith("account") for k in failures):
+            failures.add("account")
+        if "imported_id" in failures:
+            failures.add("bank_reference")
+        for field, score in scores.items():
+            if field in failures:
+                score["confirmed"] = score["rows"] = 0
+                score["failures"] += 1
+            elif obs["external"] is not None and obs["method"] == "model":
+                score["confirmed"] += 1
+                score["rows"] += obs["n"]
+    for score in scores.values():
+        score["active"] = score["confirmed"] >= THRESHOLD.get(kind, 10) and (
+            kind != "summary" or score["rows"] >= 25
+        )
+        if score["active"]:
+            score["failures"] = 0
+    return scores
 
 
 def policy_key(mail, body):
@@ -61,7 +97,10 @@ def evidence(items, receipts):
         ):
             if not tx.get(field) or tx[field] != r.get(key):
                 differences.append(f"{index}.{field}")
-        if norm(r.get("imported_payee")) != norm(tx.get("merchant")):
+        if norm(r.get("imported_payee")) not in {
+            norm(tx.get("imported_payee")),
+            norm(tx.get("merchant")),
+        }:
             differences.append(f"{index}.merchant")
     return differences
 
@@ -109,16 +148,28 @@ class Learner:
 
     def direct(self, parsed, refs):
         mail, bank, kind, key, body, old, rows = parsed
-        if not old or old["status"] != "active" or old["observations"] % 5 == 4:
+        if (
+            not old
+            or old["status"] != "active"
+            or (old["observations"] + 1) % (20 if old["verified"] >= 50 else 5) == 0
+        ):
             return
-        if bank not in ("citi", "chase") or kind != "purchase":
+        if kind not in (
+            "purchase",
+            "credit",
+            "payroll",
+            "mobile",
+            "received",
+            "sent",
+            "unknown",
+        ):
             return
         if len(rows) != 1:
             return
         source = rows[0]
         if (
-            source["amount_cents"] >= 0
-            or source["amount_cents"] % 100 == 0
+            not source["amount_cents"]
+            or (kind == "purchase" and source["amount_cents"] % 100 == 0)
             or source["bank_reference"]
             or not source["suffix"]
         ):
@@ -141,18 +192,29 @@ class Learner:
         history = self.store.verified_examples(key, binding, policy_key(mail, body))
         if len(history) < 2:
             return
+        # A merchant label can drift independently of the signed financial fields.
+        merchant = source["merchant"]
+        if self.store.run(
+            "select 1 from reliability where fingerprint=? and field='merchant' and active=0",
+            (key,),
+        ):
+            choices = {norm(x["merchant"]): x["merchant"] for x in history}
+            resolved = self.api.resolve_merchant(merchant, list(choices.values()))
+            if not isinstance(resolved, str) or norm(resolved) not in choices:
+                return
+            merchant = choices[norm(resolved)]
         category = history[0]["category"]
         if category and not any(
             c["id"] == category and not c.get("hidden") for c in refs["categories"]
         ):
             return
         if any(
-            x["merchant"] != source["merchant"]
+            x["merchant"] != merchant
             or x["category"] != category
             or x["account"] != account
             or x["requires_review"]
             or x["review_classification"] != "none"
-            or x["amount_cents"] >= 0
+            or x["amount_cents"] * source["amount_cents"] <= 0
             or x.get("bank_reference")
             or x.get("idempotency_source") != "gmail_fallback"
             for x in history
@@ -161,7 +223,7 @@ class Learner:
         tx = dict(
             index=1,
             account=account,
-            merchant=source["merchant"],
+            merchant=merchant,
             category=category,
             amount_cents=source["amount_cents"],
             date=source["date"],
@@ -175,7 +237,7 @@ class Learner:
             requires_review=False,
             review_reason=None,
             review_classification="none",
-            message="Verified purchase template",
+            message="Verified bank template",
         )
         log("pattern_direct", pattern=key, bank=bank)
         return {"transactions": [tx], "requires_review": False}, (
@@ -193,7 +255,9 @@ class Learner:
         mail, bank, kind, key, body, old, rows = parsed
         rule = json.loads(old["rule"]) if old and old["rule"] else None
         if not rows:
-            if not old and len(output["transactions"]) == 1:
+            if (not old or (not old["rule"] and old["observations"] % 3 == 0)) and len(
+                output["transactions"]
+            ) == 1:
                 labels = LABEL.findall(body)[:80]
                 if all(
                     any(label.lower() == v.lower() for v in options for label in labels)
@@ -248,10 +312,20 @@ class Learner:
         by_account = defaultdict(list)
         for row in pending:
             tx = json.loads(row["payload"])
-            by_account[tx["account"]].append(tx["date"])
+            if tx.get("account") and tx.get("date"):
+                by_account[tx["account"]].append(tx["date"])
         receipts = defaultdict(list)
         for account, dates in by_account.items():
-            for r in self.api.lookup(account, min(dates), max(dates)):
+            try:
+                history = self.api.lookup(account, min(dates), max(dates))
+            except Exception as exc:
+                log(
+                    "account_reconciliation_failed",
+                    account_ref=ref(account),
+                    error=type(exc).__name__,
+                )
+                continue
+            for r in history:
                 if r.get("tombstone") or r.get("error"):
                     continue
                 match = re.search(

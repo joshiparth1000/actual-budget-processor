@@ -1,0 +1,80 @@
+"""Aggregate operational signals only. Never copy arbitrary log fields to labels."""
+
+import time
+from collections import Counter
+from threading import Lock
+
+
+class Metrics:
+    def __init__(self):
+        self.lock = Lock()
+        self.values = Counter(duplicate_writes_total=0, sqlite_errors_total=0)
+        self.started = time.time()
+
+    def integrity(self, ok):
+        with self.lock:
+            self.values["integrity_failed"] = int(not ok)
+
+    def record(self, event, fields):
+        with self.lock:
+            if fields.get("error") == "OperationalError":
+                self.values["sqlite_errors_total"] += 1
+            if event.isidentifier() and event.isascii() and len(event) <= 50:
+                self.values[f'events_total{{event="{event}"}}'] += 1
+            if (
+                event == "job_finished"
+                and fields.get("job") == "poll"
+                and not fields.get("errors")
+            ):
+                self.values["last_poll_seconds"] = time.time()
+            if event == "model_validated":
+                self.values["model_seconds_total"] += fields["duration_ms"] / 1000
+                for key in ("prompt_tokens", "completion_tokens"):
+                    value = fields.get(key)
+                    if type(value) is int:
+                        self.values[key + "_total"] += value
+            if event in ("request_finished", "request_failed"):
+                group = fields["operation"].split(".")[0]
+                if group in ("actual", "oauth", "gmail", "model"):
+                    self.values[
+                        f'requests_total{{service="{group}",outcome="{event}"}}'
+                    ] += 1
+                    if event == "request_finished":
+                        self.values[group + "_failure_since"] = 0
+                    elif not self.values[group + "_failure_since"]:
+                        self.values[group + "_failure_since"] = time.time()
+            if event == "verification" and fields.get("matches", 0) > 1:
+                self.values["duplicate_writes_total"] += 1
+
+    def render(self, db):
+        with self.lock:
+            values = dict(self.values)
+        values.setdefault("last_poll_seconds", self.started)
+        values["live"] = int(db.mode == "live")
+        for name, sql in {
+            "suspended_fields": "count(*) from reliability where failures>0",
+            "failed_jobs": "count(*) from failed_job",
+            "proposal_retries": "count(*) from proposal where state='queued' and attempts>=5",
+            "failed_items": "count(*) from item where state='failed'",
+            "queued_decisions": "count(*) from proposal where state='queued'",
+            "queue_depth": "count(*) from work",
+            "queue_age_seconds": "unixepoch()-min(created) from work",
+            "retrying": "count(*) from work where attempt>=5",
+            "reviews_pending": "count(*) from item where state='pending'",
+            "approval_age_seconds": "unixepoch()-min(decided) from item where mode='live' and decision='approved' and state in ('ready','failed')",
+            "cleanup_age_seconds": "unixepoch()-min(i.decided) from item i join notice n on i.id=n.item where n.sent is not null and n.cleaned is null and i.decided is not null",
+            "patterns_active": "count(*) from pattern where status='active'",
+            "patterns_suspended": "count(*) from pattern where status in ('investigate','disabled')",
+            "exemptions": "count(*) from exemption",
+            "awaiting_evidence": "count(*) from observation where external is null and created>unixepoch()-2592000",
+        }.items():
+            values[name] = (
+                db.run("select " + sql.replace(" from ", " as value from ", 1))[0][
+                    "value"
+                ]
+                or 0
+            )
+        return "".join(f"budget_processor_{k} {v}\n" for k, v in sorted(values.items()))
+
+
+metrics = Metrics()

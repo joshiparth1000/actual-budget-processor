@@ -45,6 +45,8 @@ class Transaction(BaseModel):
     merchant: str
     category: str | None
     imported_id: str
+    user_notes: str = ""
+    imported_payee: str | None = None
     import_cleared: bool = True
     auto_clear_on: str | None = None
     requires_review: bool
@@ -55,6 +57,8 @@ class Transaction(BaseModel):
         notes = f"Gmail message ID: {mid}; Gmail thread ID: {thread}; transaction index: {self.index}"
         if self.auto_clear_on:
             notes += "; Auto clear on: " + self.auto_clear_on
+        if self.user_notes:
+            notes += "; " + self.user_notes
         result = dict(
             account=self.account,
             date=self.date,
@@ -64,6 +68,8 @@ class Transaction(BaseModel):
             notes=notes,
             cleared=self.import_cleared,
         )
+        if self.imported_payee:
+            result["imported_payee"] = self.imported_payee
         if self.category:
             result["category"] = self.category
         return result

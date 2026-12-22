@@ -1,0 +1,225 @@
+{
+  "groups": [
+    {
+      "name": "budget-processor",
+      "rules": [
+        {
+          "alert": "BudgetUnavailable",
+          "expr": "absent(budget_processor_live)",
+          "for": "5m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 Unavailable"
+          }
+        },
+        {
+          "alert": "BudgetPollMissing",
+          "expr": "time()-budget_processor_last_poll_seconds>900",
+          "for": "1m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 PollMissing"
+          }
+        },
+        {
+          "alert": "BudgetUnexpectedLive",
+          "expr": "budget_processor_live==1",
+          "for": "0m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 UnexpectedLive"
+          }
+        },
+        {
+          "alert": "BudgetApprovalStuck",
+          "expr": "budget_processor_approval_age_seconds>600",
+          "for": "1m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 ApprovalStuck"
+          }
+        },
+        {
+          "alert": "BudgetActualUnavailable",
+          "expr": "budget_processor_actual_failure_since>0",
+          "for": "15m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 ActualUnavailable"
+          }
+        },
+        {
+          "alert": "BudgetOAuthFailure",
+          "expr": "budget_processor_oauth_failure_since>0",
+          "for": "5m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 OAuthFailure"
+          }
+        },
+        {
+          "alert": "BudgetDuplicateMatches",
+          "expr": "increase(budget_processor_duplicate_writes_total[10m])>0",
+          "for": "0m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 DuplicateMatches"
+          }
+        },
+        {
+          "alert": "BudgetIntegrityCheck",
+          "expr": "budget_processor_integrity_failed>0",
+          "for": "0m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 IntegrityCheck"
+          }
+        },
+        {
+          "alert": "BudgetModelFailures",
+          "expr": "budget_processor_model_failure_since>0",
+          "for": "10m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 ModelFailures"
+          }
+        },
+        {
+          "alert": "BudgetCleanupDelayed",
+          "expr": "budget_processor_cleanup_age_seconds>900",
+          "for": "1m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 CleanupDelayed"
+          }
+        },
+        {
+          "alert": "BudgetQueueDelayed",
+          "expr": "budget_processor_queue_age_seconds>900",
+          "for": "1m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 QueueDelayed"
+          }
+        },
+        {
+          "alert": "BudgetFailedJobs",
+          "expr": "budget_processor_failed_jobs>0",
+          "for": "1m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 FailedJobs"
+          }
+        },
+        {
+          "alert": "BudgetProposalRetries",
+          "expr": "budget_processor_proposal_retries>0",
+          "for": "5m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 ProposalRetries"
+          }
+        },
+        {
+          "alert": "BudgetSQLiteContention",
+          "expr": "increase(budget_processor_sqlite_errors_total[15m])>=3",
+          "for": "1m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 SQLiteContention"
+          }
+        },
+        {
+          "alert": "BudgetRepeatedRetries",
+          "expr": "budget_processor_retrying>0",
+          "for": "5m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 RepeatedRetries"
+          }
+        },
+        {
+          "alert": "BudgetVolumeFull",
+          "expr": "100*(1-kubelet_volume_stats_available_bytes{persistentvolumeclaim=\"actual-budget-processor\"}/kubelet_volume_stats_capacity_bytes{persistentvolumeclaim=\"actual-budget-processor\"})>80",
+          "for": "10m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 VolumeFull"
+          }
+        },
+        {
+          "alert": "BudgetSlowModel",
+          "expr": "increase(budget_processor_model_seconds_total[30m])/increase(budget_processor_events_total{event=\"model_validated\"}[30m])>60",
+          "for": "15m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 SlowModel"
+          }
+        },
+        {
+          "alert": "BudgetTemplateDrift",
+          "expr": "delta(budget_processor_patterns_suspended[1h])>=2",
+          "for": "5m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "warning"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 TemplateDrift"
+          }
+        }
+      ]
+    }
+  ]
+}

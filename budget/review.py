@@ -5,7 +5,7 @@ from email.message import EmailMessage
 
 import httpx
 
-from . import rules
+from . import access, rules
 from .integrations.http import segment
 from .log import context, log, ref, traced_rows
 from .store import sign
@@ -62,10 +62,11 @@ class Reviews:
         item = row["id"]
         if self.live and not row["reminder"]:
             self.api.modify(row["mid"], ["review"], ["queued", "processing"])
-        notice = self.store.notice(item)
+        notice = self.store.notice(item, self.env["REVIEW_TO"])
         if not notice:
             return
         t = json.loads(row["payload"])
+        t["statement_enabled"] = True
         reason = row["reason"] or t.get("review_reason") or t.get("message")
         title, content = render_review(
             row,
@@ -79,6 +80,10 @@ class Reviews:
         )
         if not self.store.pending(item):
             return
+        edit = access.issue(self.store, "edit", item)
+        if edit:
+            origin = self.env["PUBLIC_URL"].rstrip("/")
+            content += f'<p><a href="{origin}/access#{edit}">Edit &amp; Approve</a></p>'
         sent = self.message(notice["nonce"], title, content)
         self.store.sent(notice["id"], sent)
         self.store.event(

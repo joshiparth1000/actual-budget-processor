@@ -32,6 +32,7 @@ class Actual(Transport):
             key: self.actual("/" + key) for key in ("accounts", "payees", "categories")
         }
         refs["categories"] = [x for x in refs["categories"] if not x.get("hidden")]
+        refs["rules"] = self.actual("/rules")
         return refs
 
     def lookup(self, account, start, end):
