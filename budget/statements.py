@@ -87,6 +87,16 @@ def parse(filename, data):
     return result
 
 
+def bank_identity(value):
+    if not value or value.startswith(("gmail:", "statement:")):
+        return None
+    if value.startswith("bank:"):
+        parts = value.split(":", 4)
+        if len(parts) == 5:
+            return parts[-1]
+    return value
+
+
 def matches(lines, ledger):
     ledger = [
         x
@@ -96,7 +106,7 @@ def matches(lines, ledger):
     by_id = {}
     by_name = {}
     for i, x in enumerate(ledger):
-        by_id.setdefault(x.get("imported_id"), []).append(i)
+        by_id.setdefault(bank_identity(x.get("imported_id")), []).append(i)
         by_name.setdefault(norm(x.get("imported_payee")), []).append(
             (date.fromisoformat(x["date"]), i)
         )
@@ -113,11 +123,17 @@ def matches(lines, ledger):
         candidates.append(matches)
 
     counts = Counter(i for group in candidates for i in group)
-    for (_, amount, _, _), group in zip(lines, candidates, strict=True):
+    for (_, amount, _, bank_id), group in zip(lines, candidates, strict=True):
         if not group:
             yield "No match", None
         elif len(group) > 1 or counts[group[0]] > 1:
             yield "Ambiguous", None
+        elif (
+            bank_id
+            and (other := bank_identity(ledger[group[0]].get("imported_id")))
+            and other != bank_id
+        ):
+            yield "Conflicting bank identifiers", ledger[group[0]]
         elif ledger[group[0]]["amount"] != amount:
             yield "Amount differs", ledger[group[0]]
         else:
@@ -145,7 +161,7 @@ def protected(tx):
     ) or not tx.get("id")
 
 
-def discrepancies(account, lines, ledger, complete=None):
+def discrepancies(account, lines, ledger, complete=None, *, comparison=None):
     from .patterns import digest
 
     seen = set()
@@ -154,7 +170,9 @@ def discrepancies(account, lines, ledger, complete=None):
         by_amount.setdefault(x.get("amount"), set()).add(date.fromisoformat(x["date"]))
     occurrences = Counter((d, a, norm(n)) for d, a, n, _ in lines)
     references = Counter(key for _, _, _, key in lines if key)
-    for line, (status, target) in zip(lines, matches(lines, ledger), strict=True):
+    if comparison is None:
+        comparison = matches(lines, ledger)
+    for line, (status, target) in zip(lines, comparison, strict=True):
         day, amount, name, bank_id = line
         if target:
             seen.add(target.get("id"))

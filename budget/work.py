@@ -60,7 +60,11 @@ class Queue:
     def finish(self, row, failed, error="RuntimeError"):
         owner = row["owner"]
         with closing(self.db.connect()) as db, db:
-            if failed and row["attempt"] >= 8 and row["kind"] == "extract":
+            if (
+                failed
+                and row["attempt"] >= self.db.limits.attempts
+                and row["kind"] == "extract"
+            ):
                 if db.execute("delete from work where owner=?", (owner,)).rowcount:
                     db.execute(
                         "insert or replace into failed_job(kind,target,lane,stamp,error) values(?,?,?,unixepoch(),?)",
@@ -141,6 +145,15 @@ class Queue:
         else:
             getattr(s, kind)()
 
+    def perform(self, row):
+        with job(row["kind"], self.db.mode):
+            try:
+                self.execute(row)
+            except Exception as exc:
+                self.finish(row, True, type(exc).__name__)
+                raise
+            self.finish(row, False)
+
     def loop(self, lane):
         signal = self.signals[lane]
         while not self.stop.is_set():
@@ -150,13 +163,7 @@ class Queue:
                 if not row:
                     signal.wait(5)
                     continue
-                with job(row["kind"], self.db.mode):
-                    try:
-                        self.execute(row)
-                    except Exception as exc:
-                        self.finish(row, True, type(exc).__name__)
-                        raise
-                    self.finish(row, False)
+                self.perform(row)
             except Exception as exc:
                 log("worker_failure", error=type(exc).__name__)
                 self.stop.wait(2)
@@ -188,7 +195,7 @@ class Queue:
         self.db.run(
             "delete from validation_retry where mid in (select mid from observation where created<unixepoch()-2592000)"
         )
-        self.db.run("delete from access where created<unixepoch()-691200")
+        self.db.run("delete from access where expires<unixepoch()-86400")
         self.db.run(
             "delete from proposal where kind='batch' and coalesce(decided,issued)<unixepoch()-691200"
         )

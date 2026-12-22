@@ -67,5 +67,7 @@ def render_review(row, t, reason, evidence, nonce, key, origin, live):
     return (
         title,
         content
-        + "<p>One click records this decision. Review links expire in seven days.</p>",
+        + "<p>One click records this decision. Review links expire in "
+        + str(t.get("link_days", 7))
+        + " days.</p>",
     )

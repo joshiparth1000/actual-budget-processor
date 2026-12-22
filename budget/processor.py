@@ -8,6 +8,7 @@ import httpx
 
 from . import policy, rules
 from .batch import Batch
+from .config import Limits
 from .integrations.http import segment
 from .integrations.litellm import CONTRACT
 from .learning import Learner
@@ -41,6 +42,7 @@ def body(group):
 class Service:
     def __init__(self, store, api, key):
         self.store = store
+        store.limits = Limits.load(api.env)
         self.learner = Learner(store, api)
         self.reviews = Reviews(store, api, key)
         self.api = api
@@ -95,19 +97,6 @@ class Service:
             return False
         return ok
 
-    def poll(self):
-        self.discover_all()
-        batch = Batch(self.api)
-        for row in self.store.queued():
-            with context(mail_ref=ref(row["mid"])):
-                self.ingest_mail(row["mid"], batch)
-        self.process(batch)
-        for check in (self.learner.reconcile, self.learner.scout):
-            try:
-                check()
-            except Exception as exc:
-                log("pattern_check_failed", stage=check.__name__, error=error_name(exc))
-
     def ingest_mail(self, mid, batch):
         start = time.monotonic()
         stage = "fetch"
@@ -148,7 +137,7 @@ class Service:
             policy.enrich(self.store, parsed, observation, rows, refs)
             for candidate in rows:
                 if candidate["state"] != "skipped":
-                    policy.category(candidate, refs, self.api)
+                    policy.category(candidate, refs, self.api, self.store.limits)
             stage = "save"
             self.store.save(mail, rows, observation)
             log("candidates_saved", count=len(rows), duration_ms=elapsed(start))
@@ -194,10 +183,6 @@ class Service:
     def process(self, batch=None, *, effects=True):
         # One-shot jobs select only decisions. The next poll also picks up failed or missed work.
         decisions_only = batch is None
-        if decisions_only and not self.live:
-            if effects:
-                self.reviews.cleanup()
-            return
         batch = batch or Batch(self.api)
         rows = self.store.work(decisions_only)
         for row in rows:
@@ -229,7 +214,10 @@ class Service:
             self.api.read(row["mid"])
         refs = batch.references()
         if not rules.valid(t, refs):
-            raise ValueError("Invalid approved transaction")
+            self.store.reopen(
+                row, "Invalid transaction fields. Edit or deny this transaction."
+            )
+            return False
         if t["category"] not in {c["id"] for c in refs["categories"]}:
             t["category"] = None
         start = time.monotonic()
@@ -270,7 +258,8 @@ class Service:
             self.store.predict(row, verdict, detail)
         if verdict == "review":
             if approved:
-                raise ValueError("Unresolved collision")
+                self.store.reopen(row, detail)
+                return False
             self.store.run("delete from exemption where scope=?", (t.get("scope"),))
             self.store.transition(row, State.REVIEW, detail)
         elif verdict == "matched":
@@ -347,7 +336,7 @@ class Service:
                 if not hits and any(
                     x.get("imported_id") == t["imported_id"] for x in saved
                 ):
-                    self.fail(row, ValueError("Conflicting imported transaction"))
+                    self.store.reopen(row, "Conflicting imported transaction")
                 elif len(hits) == 1:
                     tid = hits[0]["id"]
                     kind = (
@@ -365,7 +354,7 @@ class Service:
                     )
                 elif hits:
                     if row["decision"]:
-                        self.fail(row, ValueError("Multiple verification matches"))
+                        self.store.reopen(row, "Multiple verification matches")
                     else:
                         self.store.transition(
                             row, State.REVIEW, "Multiple verification matches"

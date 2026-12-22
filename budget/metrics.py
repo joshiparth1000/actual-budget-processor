@@ -1,22 +1,33 @@
 """Aggregate operational signals only. Never copy arbitrary log fields to labels."""
 
+import logging
 import time
 from collections import Counter
 from threading import Lock
 
 
-class Metrics:
+class Metrics(logging.Handler):
     def __init__(self):
-        self.lock = Lock()
+        super().__init__()
+        self.guard = Lock()
         self.values = Counter(duplicate_writes_total=0, sqlite_errors_total=0)
         self.started = time.time()
 
+    def emit(self, record):
+        try:
+            self.record(
+                getattr(record, "event", "runtime"), getattr(record, "fields", {})
+            )
+        except (KeyError, TypeError, ValueError, AttributeError):
+            # Bad telemetry cannot fail a transaction.
+            return
+
     def integrity(self, ok):
-        with self.lock:
+        with self.guard:
             self.values["integrity_failed"] = int(not ok)
 
     def record(self, event, fields):
-        with self.lock:
+        with self.guard:
             if fields.get("error") == "OperationalError":
                 self.values["sqlite_errors_total"] += 1
             if event.isidentifier() and event.isascii() and len(event) <= 50:
@@ -47,7 +58,7 @@ class Metrics:
                 self.values["duplicate_writes_total"] += 1
 
     def render(self, db):
-        with self.lock:
+        with self.guard:
             values = dict(self.values)
         values.setdefault("last_poll_seconds", self.started)
         values["live"] = int(db.mode == "live")

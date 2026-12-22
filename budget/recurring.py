@@ -149,6 +149,12 @@ def anomalies(
     recur = schedule.get("date")
     if isinstance(recur, dict) and due > today + timedelta(days=tolerance):
         due = advance(due, recur["frequency"], -int(recur.get("interval", 1)))
+    if (
+        isinstance(recur, dict)
+        and recur.get("start")
+        and due < date.fromisoformat(recur["start"])
+    ):
+        return
     if not -tolerance <= (today - due).days <= max(31, grace + 1):
         return
     lo, hi = amount_range(schedule)

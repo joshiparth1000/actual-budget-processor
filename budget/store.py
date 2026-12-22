@@ -6,6 +6,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 
+from .config import Limits
 from .learning import field_scores
 from .log import identity, log, ref
 from .models import Cleanup, Decision, Outcome, State, Transaction
@@ -17,6 +18,8 @@ CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
 CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS statement_file(account TEXT,hash TEXT,stamp REAL,PRIMARY KEY(account,hash));
 CREATE TABLE IF NOT EXISTS access(hash TEXT PRIMARY KEY,purpose TEXT,item INTEGER REFERENCES item(id),created REAL,expires REAL,session TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS finance_retry(item INTEGER PRIMARY KEY REFERENCES item(id),attempts INTEGER,due REAL);
+CREATE TABLE IF NOT EXISTS remember_request(item INTEGER PRIMARY KEY REFERENCES item(id),scope TEXT);
 CREATE TABLE IF NOT EXISTS exemption(scope TEXT PRIMARY KEY,stamp REAL);
 CREATE TABLE IF NOT EXISTS pause(item INTEGER PRIMARY KEY,until REAL,through INTEGER);
 CREATE TABLE IF NOT EXISTS failed_job(id INTEGER PRIMARY KEY,kind TEXT,target TEXT,lane TEXT,stamp REAL,error TEXT,UNIQUE(kind,target));
@@ -27,6 +30,7 @@ CREATE TABLE IF NOT EXISTS layout_sample(mail_ref TEXT PRIMARY KEY,bank TEXT,kin
 CREATE TABLE IF NOT EXISTS pattern_scan(id INTEGER PRIMARY KEY,stamp REAL);
 
 CREATE TABLE IF NOT EXISTS reliability(fingerprint TEXT,field TEXT,confirmed INTEGER,failures INTEGER,active INTEGER,PRIMARY KEY(fingerprint,field));
+CREATE TABLE IF NOT EXISTS settlement_change(mid TEXT PRIMARY KEY,fields TEXT,stamp REAL);
 CREATE TABLE IF NOT EXISTS validation_retry(mid TEXT PRIMARY KEY,attempts INTEGER,next_check REAL);
 CREATE TABLE IF NOT EXISTS pattern(fingerprint TEXT PRIMARY KEY,bank TEXT,kind TEXT,rule TEXT,status TEXT,first_seen REAL,last_seen REAL,observations INTEGER,verified INTEGER,failures INTEGER);
 CREATE TABLE IF NOT EXISTS observation(mid TEXT PRIMARY KEY REFERENCES mail(mid),fingerprint TEXT REFERENCES pattern(fingerprint),binding TEXT,policy TEXT,method TEXT,differences TEXT,external TEXT,created REAL,checked REAL DEFAULT 0);
@@ -57,6 +61,7 @@ CREATE TABLE IF NOT EXISTS prediction(item INTEGER PRIMARY KEY,stamp REAL,rule T
 
 class Store:
     def __init__(self, path, mode="dry-run"):
+        self.limits = Limits()
         self.mode = mode
         self.path = path
         with closing(self.connect()) as db:
@@ -127,7 +132,7 @@ class Store:
             """select i.*,m.thread from item i join mail m using(mid)
             where (i.state in ('ready','failed') or (i.state='pending' and i.mode='dry-run'
              and not exists(select 1 from prediction where item=i.id)))
-             and (?=0 or i.decision is not null) order by m.created,i.mid,i.idx""",
+             and not exists(select 1 from finance_retry f where f.item=i.id and f.due>unixepoch()) and (?=0 or i.decision is not null) order by m.created,i.mid,i.idx""",
             (decisions_only,),
         )
 
@@ -138,15 +143,77 @@ class Store:
         )
         log(event, item=item)
 
+    def reopen(self, row, reason):
+        # Invalidate every link from the prior review, including open edit sessions.
+        with closing(self.connect()) as db, db:
+            item = row["id"]
+            if not db.execute(
+                """update item set state='pending',decision=null,decided=null,error=null,outcome=null,evidence=null,
+                payload=json_remove(payload,'$.remember','$.exempt') where id=? and state=?""",
+                (item, row["state"]),
+            ).rowcount:
+                return
+            db.execute("delete from remember_request where item=?", (item,))
+            db.execute(
+                "delete from exemption where scope=json_extract(?,'$.scope')",
+                (row["payload"],),
+            )
+            db.execute("delete from finance_retry where item=?", (item,))
+            db.execute("delete from access where item=?", (item,))
+            db.execute(
+                "insert or replace into pause values(?,0,(select coalesce(max(id),0) from notice where item=?))",
+                (item, item),
+            )
+            db.execute(
+                "insert into audit(item,stamp,event,detail) values(?,unixepoch(),'pending',?)",
+                (item, reason),
+            )
+        log("review_reopened", **identity(row))
+
     def failure(self, row, error):
-        self.run(
-            """update item set error=?,
-        state=case when state='ready' then 'failed' else state end,
-        outcome=case when state in ('ready','failed') then 'failed' else outcome end
-        where id=? and state=?""",
-            (error, row["id"], row["state"]),
-        )
+        attempts = 0
+        with closing(self.connect()) as db, db:
+            if not db.execute(
+                """update item set error=?,
+              state=case when state='ready' then 'failed' else state end,
+              outcome=case when state in ('ready','failed') then 'failed' else outcome end
+              where id=? and state=?""",
+                (error, row["id"], row["state"]),
+            ).rowcount:
+                return
+            if row["state"] in (State.READY, State.FAILED):
+                attempts = db.execute(
+                    """insert into finance_retry values(?,1,unixepoch()+30)
+                  on conflict(item) do update set attempts=attempts+1,due=unixepoch()+min(3600,30*(1<<min(attempts,7))) returning attempts""",
+                    (row["id"],),
+                ).fetchone()[0]
         self.event(row["id"], "retry needed", error)
+        if attempts >= self.limits.attempts:
+            self.reopen(
+                dict(row, state=State.FAILED),
+                "Processing retries exhausted. Check Actual before deciding again.",
+            )
+
+    def record_decision(self, db, item, action, now):
+        if action == "duplicate":
+            action = "ignored"
+        if action == "ignored":
+            db.execute(
+                "delete from exemption where scope=(select json_extract(payload,'$.scope') from item where id=?)",
+                (item,),
+            )
+        return db.execute(
+            """update item set state=?,decision=?,decided=?,outcome=?,error=null where id=? and state='pending' returning id,mid,idx""",
+            (
+                State.DONE
+                if self.mode == "dry-run" and action == "ignored"
+                else State.READY,
+                action,
+                now,
+                Outcome.SKIPPED if action == "ignored" else None,
+                item,
+            ),
+        ).fetchone()
 
     def predict(self, row, verdict, detail):
         self.run(
@@ -169,7 +236,7 @@ class Store:
 
     def reviews(self):
         return self.run("""select i.*,
-        exists(select 1 from notice where item=i.id and sent is not null) as reminder,
+        exists(select 1 from notice where item=i.id and sent is not null and id>coalesce((select through from pause where item=i.id and until=0),0)) as reminder,
         (select detail from audit where item=i.id and event='pending' order by id desc limit 1) as reason
         from item i where state='pending'""")
 
@@ -319,6 +386,21 @@ class Store:
                 "insert or replace into validation_retry values(?,0,unixepoch()+86400)",
                 (mid,),
             )
+            # A later amount adjustment is not evidence that extraction was wrong.
+            if (
+                old["external"] == "[]"
+                and diff
+                and all(x.endswith(".amount_cents") for x in diff)
+            ):
+                db.execute(
+                    "insert or replace into settlement_change values(?,?,unixepoch())",
+                    (mid, json.dumps(diff)),
+                )
+                db.execute(
+                    "delete from exemption where scope in (select json_extract(payload,'$.scope') from item where mid=?)",
+                    (mid,),
+                )
+                return
             if old["external"] == json.dumps(diff):
                 return
             if diff:
@@ -435,6 +517,17 @@ class Store:
                 ),
             ).rowcount:
                 raise ValueError("Concurrent state change")
+            db.execute("delete from finance_retry where item=?", (row["id"],))
+            if state in (State.VERIFIED, State.DONE):
+                if outcome in (Outcome.CREATED, Outcome.UPDATED, Outcome.SIMULATED):
+                    db.execute(
+                        """insert or replace into exemption select scope,unixepoch() from remember_request r where item=?
+                          and not exists(select 1 from item i where json_extract(i.payload,'$.scope')=r.scope and i.decided>unixepoch()-15552000
+                            and (i.decision='ignored' or exists(select 1 from audit a where a.item=i.id and a.event='edited')
+                              or exists(select 1 from settlement_change c where c.mid=i.mid)))""",
+                        (row["id"],),
+                    )
+                db.execute("delete from remember_request where item=?", (row["id"],))
             db.execute(
                 "insert into audit(item,stamp,event,detail) values(?,?,?,?)",
                 (row["id"], time.time(), state, detail),
@@ -456,6 +549,13 @@ class Store:
             pause = db.execute("select * from pause where item=?", (item,)).fetchone()
             if pause and (pause["until"] is None or pause["until"] > now):
                 return
+            if (
+                pause
+                and pause["until"] == 0
+                and last
+                and last["id"] <= pause["through"]
+            ):
+                last = None
             if last and not last["sent"]:
                 if not pause or last["id"] > pause["through"]:
                     return dict(last)
@@ -505,7 +605,7 @@ class Store:
                 """select n.id,n.item,i.payload from notice n join item i on i.id=n.item
               left join pause p on p.item=i.id where n.nonce=? and i.state='pending' and n.id>coalesce(p.through,0)
               and (n.created>=? or n.id<= (select legacy from link_epoch))""",
-                (nonce, now - 7 * 86400),
+                (nonce, now - self.limits.review_days * 86400),
             ).fetchone()
             if not current or (
                 recipient is not None
@@ -537,23 +637,11 @@ class Store:
                 )
                 return True
             if action == "remember":
-                db.execute("insert or replace into exemption values(?,?)", (scope, now))
+                db.execute(
+                    "insert or replace into remember_request values(?,?)", (item, scope)
+                )
                 action = "approved"
-            if action == "duplicate":
-                action = "ignored"
-            if action == "ignored":
-                db.execute("delete from exemption where scope=?", (scope,))
-            row = db.execute(
-                """update item set state=?,decision=?,decided=?,outcome=? where state='pending' and id=(
-   select item from notice n where nonce=?) returning id,mid,idx""",
-                (
-                    State.READY if self.mode == "live" else State.DONE,
-                    action,
-                    now,
-                    Outcome.SKIPPED if action == Decision.DENY else None,
-                    nonce,
-                ),
-            ).fetchone()
+            row = self.record_decision(db, item, action, now)
         if row:
             log("decision_recorded", decision=action, **identity(row))
         return bool(row)

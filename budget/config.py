@@ -3,6 +3,32 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
+def bounded(env, key, default, low, high):
+    value = int(env.get(key, default))
+    if not low <= value <= high:
+        raise ValueError("Out of range " + key)
+    return value
+
+
+@dataclass(frozen=True)
+class Limits:
+    attempts: int = 8
+    review_days: int = 7
+    approvals: int = 5
+    ceiling: int = 25000
+    confidence: int = 95
+
+    @classmethod
+    def load(cls, env):
+        return cls(
+            bounded(env, "MAX_ATTEMPTS", 8, 1, 20),
+            bounded(env, "REVIEW_DAYS", 7, 1, 30),
+            bounded(env, "REMEMBER_APPROVALS", 5, 5, 100),
+            bounded(env, "REMEMBER_MAX_CENTS", 25000, 1, 25000),
+            bounded(env, "CATEGORY_CONFIDENCE_PERCENT", 95, 95, 100),
+        )
+
+
 @dataclass(frozen=True)
 class Config:
     mode: str
@@ -18,6 +44,13 @@ def validate(env):
     if env.get("SCHEDULER_ENABLED", "true") not in ("true", "false"):
         raise ValueError("Invalid SCHEDULER_ENABLED")
     enabled = env.get("SCHEDULER_ENABLED", "true") == "true"
+    for key, default, maximum in (
+        ("SCHEDULE_GRACE_DAYS", 3, 31),
+        ("SCHEDULE_TOLERANCE_DAYS", 3, 31),
+        ("FIXED_INCREASE_PERCENT", 5, 1000),
+        ("VARIABLE_CHANGE_PERCENT", 50, 1000),
+    ):
+        bounded(env, key, default, 0, maximum)
     required = (
         "CLIENT_ID",
         "CLIENT_SECRET",

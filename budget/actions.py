@@ -59,7 +59,7 @@ def decide(s, token, action):
         db.execute("begin immediate")
         row = db.execute(
             "select * from proposal where id=? and state='pending' and due<=? and issued>?",
-            (key, now, now - 604800),
+            (key, now, now - s.store.limits.review_days * 86400),
         ).fetchone()
         if (
             not row
@@ -74,7 +74,7 @@ def decide(s, token, action):
             for member, version in members:
                 if not db.execute(
                     "select 1 from proposal where id=? and version=? and kind='missing' and state='pending' and issued>?",
-                    (member, version, now - 604800),
+                    (member, version, now - s.store.limits.review_days * 86400),
                 ).fetchone():
                     return False
             for member, version in members:
@@ -99,8 +99,8 @@ def deliver(s):
             else [group]
         )
         rows = s.store.run(
-            """select * from proposal where state='pending' and due<=? and (issued is null or issued<=?) and kind in (select value from json_each(?)) order by id limit 100""",
-            (now, now - 604800, json.dumps(kinds)),
+            """select * from proposal where state='pending' and due<=? and (issued is null or (kind!='schedule' and issued<=?)) and kind in (select value from json_each(?)) order by id limit 100""",
+            (now, now - s.store.limits.review_days * 86400, json.dumps(kinds)),
         )
         if not rows:
             continue
@@ -277,6 +277,13 @@ def process(s):
         except Exception as exc:
             failures += 1
             log("proposal_failed", kind=row["kind"], error=type(exc).__name__)
+            if row["attempts"] + 1 >= s.store.limits.attempts:
+                p["label"] += " · Retries exhausted. Verify the result in Actual."
+                s.store.run(
+                    "update proposal set kind='investigate',state='pending',payload=?,issued=null,attempts=attempts+1 where id=?",
+                    (json.dumps(p), row["id"]),
+                )
+                continue
             s.store.run(
                 "update proposal set attempts=attempts+1,due=unixepoch()+min(3600,30*(1<<min(attempts,7))) where id=?",
                 (row["id"],),

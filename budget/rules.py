@@ -146,6 +146,18 @@ def prepare(mail, output, refs):
         t["state"] = (
             "skipped" if skip else "pending" if t["requires_review"] else "ready"
         )
+        if (
+            t["state"] == "ready"
+            and (t["amount_cents"] or 0) < 0
+            and has(
+                r"\b(?:temporary hold|amount (?:may change|is not final)|preauthorization hold)\b"
+            )
+        ):
+            t.update(
+                state="pending",
+                requires_review=True,
+                review_reason="Possible temporary amount. Confirm the final charge.",
+            )
         rows.append(t)
     if not rows:
         raise ValueError("empty extraction")

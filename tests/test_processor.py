@@ -100,10 +100,29 @@ class Fake:
         return {"added": ["saved"]}
 
 
+def poll(service):
+    """Synchronously drain the actual worker jobs in a deterministic order."""
+    from budget.work import Queue
+
+    q = Queue(service)
+    q.put("poll")
+    for lane in (
+        "discovery",
+        "extract",
+        "writer",
+        "notice",
+        "cleanup",
+        "reconcile",
+        "learn",
+    ):
+        while row := q.claim(lane):
+            q.perform(row)
+
+
 def build(tmp_path, live=False, rows=None):
     api = Fake(live, rows or [TX])
     s = Service(Store(tmp_path / "test.db", "live" if live else "dry-run"), api, KEY)
-    s.poll()
+    poll(s)
     return s
 
 
@@ -126,8 +145,12 @@ def decision(s, which=0):
 def test_one_click(tmp_path, live, choice, monkeypatch):
     from datetime import datetime
 
-    noon = datetime(2026, 12, 22, 12, tzinfo=rules.ZONE).timestamp()
-    monkeypatch.setattr("budget.store.time.time", lambda: noon)
+    class Daytime(datetime):
+        @classmethod
+        def fromtimestamp(cls, value, tz=None):
+            return datetime.fromtimestamp(value, tz).replace(hour=12)
+
+    monkeypatch.setattr("budget.store.datetime", Daytime)
     s = build(tmp_path, live, [dict(TX, requires_review=True)])
     assert len(s.api.sent) == 1
     assert ("DRY RUN" in s.api.sent[0]["subject"]) != live
@@ -154,7 +177,7 @@ def test_one_click(tmp_path, live, choice, monkeypatch):
 
 def test_normal(tmp_path):
     s = build(tmp_path, True)
-    s.poll()
+    poll(s)
     assert len(s.api.posts) == 1 and not s.api.sent
     assert (
         s.api.posts[0]["transactions"][0]["notes"]
@@ -401,7 +424,7 @@ def test_restart_after_lost_response(tmp_path, monkeypatch):
     monkeypatch.setattr(Fake, "actual", interrupted)
     s = build(tmp_path, True)
     restarted = Service(Store(tmp_path / "test.db", "live"), s.api, KEY)
-    restarted.poll()
+    poll(restarted)
     assert len(s.api.posts) == 1 and not s.api.sent
     assert s.store.run("select state from item")[0]["state"] == "completed"
 
@@ -648,7 +671,10 @@ def test_persistent_trace(tmp_path, caplog):
         "message_fetched",
     } <= {x["event"] for x in lines}
     assert all(x.get("item", 2) == 2 for x in lines)
-    assert len({x["run_id"] for x in lines[1:]}) == 1
+    jobs = {(x["job"], x["run_id"]) for x in lines[1:]}
+    assert {j for j, _ in jobs} == {"poll", "extract", "route"}
+    assert len(jobs) == len({run for _, run in jobs}) == 3
+    assert len({x["mail_ref"] for x in lines[1:]}) == 1
     assert "Private Cafe" not in str(lines[1:])
     assert "gmail:abc" not in str(lines[1:])
     assert list(timeline(store.path, item=1))[0]["merchant"] == TX["merchant"]
@@ -711,7 +737,7 @@ def test_cleanup_retry_only(tmp_path):
         dict(state="verified", cleanup="failed")
     ]
     s.api.trash_message = s.api.writes.append
-    s.poll()
+    poll(s)
     assert len(s.api.posts) == 1
     assert [x for x in s.api.writes if isinstance(x, str)][-2:] == ["notice-1", "abc"]
     assert s.store.run("select cleanup from item") == [dict(cleanup="completed")]
@@ -809,13 +835,14 @@ def test_parse_before_timeout_and_retry(tmp_path, caplog):
     api.extract = unavailable
     db = Store(tmp_path / "dry.db")
     s = Service(db, api, KEY)
-    s.poll()
+    poll(s)
     sequence = [getattr(r, "event", None) for r in caplog.records]
     assert sequence.index("pattern_parsed") < sequence.index("model_started")
     assert db.queued() == [{"mid": "abc"}]
     assert not db.run("select * from item") and not api.sent and not api.writes
+    db.run("update work set due=0 where kind='extract'")
     api.extract = lambda *args: {"transactions": [TX]}
-    s.poll()
+    poll(s)
     assert db.run("select count(*) as n from observation") == [{"n": 1}]
     assert not db.queued()
 
@@ -833,7 +860,7 @@ def test_failed_search_does_not_block_saved_mail_or_scout(tmp_path, monkeypatch)
     monkeypatch.setattr(api, "search", unavailable)
     monkeypatch.setattr(service.learner, "reconcile", unavailable)
     monkeypatch.setattr(service.learner, "scout", lambda: scanned.append(True))
-    service.poll()
+    poll(service)
     assert scanned == [True]
     assert not db.queued()
     assert db.run("select state from item") == [{"state": "completed"}]
@@ -920,8 +947,8 @@ def test_dry_cleanup_retry(tmp_path, monkeypatch):
         {"decision": "approved", "state": "completed"}
     ]
     monkeypatch.setattr(s.api, "trash_dry_review", original)
-    s.poll()
-    s.poll()
+    poll(s)
+    poll(s)
     assert (
         s.api.writes == ["notice-1"]
         and not s.api.posts

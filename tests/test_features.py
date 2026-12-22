@@ -316,6 +316,8 @@ def test_approval_is_never_implied(tmp_path):
         assert s.store.decide(
             s.key, sign(s.key, nonce, "remember" if i == 5 else "approved")
         )
+        assert not s.store.run("select * from exemption")
+        s.process()
     assert candidate()["state"] == "ready"
     parsed.body = "temporary hotel hold"
     assert candidate()["state"] == "pending"

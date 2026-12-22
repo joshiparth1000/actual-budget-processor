@@ -29,7 +29,10 @@ def issue(store, purpose, item=None):
     token = secrets.token_urlsafe(32)
     with closing(store.connect()) as db, db:
         db.execute("begin immediate")
-        db.execute("delete from access where created<?", (now - 8 * 86400,))
+        db.execute(
+            "delete from access where created<?",
+            (now - (store.limits.review_days + 1) * 86400,),
+        )
         count, last = db.execute(
             "select count(*),max(created) from access where purpose=? and item is ? and created>?",
             (purpose, item, now - 3600),
@@ -43,7 +46,8 @@ def issue(store, purpose, item=None):
                 purpose,
                 item,
                 now,
-                now + (900 if purpose == "upload" else 604800),
+                now
+                + (900 if purpose == "upload" else store.limits.review_days * 86400),
             ),
         )
     return token
@@ -256,17 +260,12 @@ def mount(app, s, wake):
             (min(days) - timedelta(days=3)).isoformat(),
             (max(days) + timedelta(days=3)).isoformat(),
         )
-        results = list(
-            statements.compare(
-                lines, [x for x in ledger if x.get("account") == account]
-            )
-        )
+        ledger = [x for x in ledger if x.get("account") == account]
+        comparison = list(statements.matches(lines, ledger))
+        results = [status for status, _ in comparison]
         proposals = list(
             statements.discrepancies(
-                account,
-                lines,
-                [x for x in ledger if x.get("account") == account],
-                complete,
+                account, lines, ledger, complete, comparison=comparison
             )
         )
         with closing(store.connect()) as db, db:
@@ -297,11 +296,12 @@ def mount(app, s, wake):
                         "insert or ignore into proposal(id,kind,payload) values(?,?,?)",
                         (key, kind, json.dumps(payload)),
                     )
+            if complete:
                 db.execute(
                     """update pause set until=unixepoch() where until is null and item in (select id from item where account=? and state='pending' and json_extract(payload,'$.date') between ? and ?)""",
-                    (account, min(days).isoformat(), max(days).isoformat()),
+                    (account, *complete),
                 )
-        if wake and fresh:
+        if wake and (fresh or complete):
             wake()
         log("statements_compared", count=len(lines), matched=results.count("Matched"))
         return (
@@ -337,6 +337,15 @@ def mount(app, s, wake):
             category=form.get("category") or None,
             user_notes=notes,
         )
+        original = json.loads(row["payload"])
+        if t.get("idempotency_source") == "bank_reference" or t[
+            "imported_id"
+        ].startswith("bank:"):
+            if not t.get("bank_reference"):
+                raise ValueError
+            t["imported_id"] = (
+                f"bank:{t['account']}:{t['date']}:{t['amount_cents']}:{t['bank_reference']}"
+            )
         refs = s.api.references()
         if (
             not rules.valid(t, refs)
@@ -351,8 +360,24 @@ def mount(app, s, wake):
         existing = s.api.lookup(
             t["account"], rules.shift(t["date"], -3), rules.shift(t["date"], 3)
         )
+        if original.get("date") and original["date"] != t["date"]:
+            try:
+                window = (
+                    rules.shift(original["date"], -3),
+                    rules.shift(original["date"], 3),
+                )
+            except ValueError:
+                window = None
+            if window and any(
+                x.get("imported_id") == original["imported_id"]
+                for x in s.api.lookup(t["account"], *window)
+            ):
+                raise HTTPException(409, "Original transaction already exists.")
         if (
-            any(x.get("imported_id") == t["imported_id"] for x in existing)
+            any(
+                x.get("imported_id") in (t["imported_id"], original["imported_id"])
+                for x in existing
+            )
             or rules.match(t, row["mid"], existing, refs, False)[0] != "import"
         ):
             raise HTTPException(
@@ -370,16 +395,9 @@ def mount(app, s, wake):
             )
             db.execute("delete from exemption where scope=?", (t.get("scope"),))
             if not db.execute(
-                "update item set payload=?,merchant=?,decision='approved',decided=?,state=? where id=? and state='pending' and payload=?",
-                (
-                    payload,
-                    rules.norm(merchant),
-                    now,
-                    "ready" if s.live else "completed",
-                    row["item"],
-                    row["payload"],
-                ),
-            ).rowcount:
+                "update item set payload=?,merchant=? where id=? and state='pending' and payload=?",
+                (payload, rules.norm(merchant), row["item"], row["payload"]),
+            ).rowcount or not store.record_decision(db, row["item"], "approved", now):
                 raise HTTPException(409)
         log("review_edited", item=row["item"])
         if wake:

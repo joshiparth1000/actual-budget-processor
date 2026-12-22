@@ -67,6 +67,7 @@ class Reviews:
             return
         t = json.loads(row["payload"])
         t["statement_enabled"] = True
+        t["link_days"] = self.store.limits.review_days
         reason = row["reason"] or t.get("review_reason") or t.get("message")
         title, content = render_review(
             row,

@@ -10,6 +10,7 @@ import uvicorn
 from .clients import Clients
 from .config import validate
 from .log import Formatter, TraceHandler, configure, exception_fields, log
+from .metrics import metrics
 from .processor import Service
 from .scheduler import configure_jobs
 from .store import Store
@@ -38,6 +39,8 @@ def make_app(env):
                 cleanup.callback(sink.close)
                 sink.setFormatter(Formatter())
                 logger = logging.getLogger("processor")
+                logger.addHandler(metrics)
+                cleanup.callback(logger.removeHandler, metrics)
                 logger.addHandler(sink)
                 cleanup.callback(logger.removeHandler, sink)
                 if enabled:

@@ -5,6 +5,7 @@ import re
 import time
 from statistics import median
 
+from .config import Limits
 from .log import log
 from .patterns import digest
 from .rules import norm, shift, valid
@@ -42,6 +43,15 @@ def enrich(store, parsed, observation, rows, refs):
                 requires_review=True,
                 review_reason="Bank parser and model disagree. Verify the financial fields.",
             )
+        risk = RISK.search(
+            parsed.body + " " + t["merchant"] + " " + str(t.get("review_reason"))
+        )
+        if risk and parsed.kind == "purchase" and t["state"] == "ready":
+            t.update(
+                state="pending",
+                requires_review=True,
+                review_reason="Possible temporary amount. Confirm the final charge.",
+            )
         if len(parsed.rows) != len(rows) or not valid(t, refs):
             continue
         source = parsed.rows[i]
@@ -53,22 +63,10 @@ def enrich(store, parsed, observation, rows, refs):
             json.dumps([parsed.key, observation[4], t["account"], norm(t["merchant"])])
         )
         t["scope"] = scope
-        if (
-            parsed.kind == "purchase"
-            and RISK.search(t["merchant"] + " " + str(t.get("review_reason")))
-            and t["state"] == "ready"
-        ):
-            t.update(
-                state="pending",
-                requires_review=True,
-                review_reason="Possible temporary amount. Confirm the final charge.",
-            )
-        if diff or RISK.search(
-            parsed.body + " " + t["merchant"] + " " + str(t.get("review_reason"))
-        ):
+        if diff or risk:
             store.run("delete from exemption where scope=?", (scope,))
             continue
-        if abs(t["amount_cents"]) > 25000:
+        if abs(t["amount_cents"]) > store.limits.ceiling:
             store.run("delete from exemption where scope=?", (scope,))
             continue
         if (
@@ -78,7 +76,7 @@ def enrich(store, parsed, observation, rows, refs):
             or norm(source["merchant"]) != norm(t["merchant"])
             or t.get("review_classification") in ("ambiguous", "invalid", "duplicate")
             or t["state"] != "pending"
-            or not -25000 <= t["amount_cents"] < 0
+            or not -store.limits.ceiling <= t["amount_cents"] < 0
             or not re.fullmatch(
                 r"(?:transaction |purchase |amount |is )*(?:pending|pending authorization|pending purchase)[. ]*",
                 str(t.get("review_reason")).lower(),
@@ -86,11 +84,11 @@ def enrich(store, parsed, observation, rows, refs):
         ):
             continue
         history = store.run(
-            """select decision,json_extract(payload,'$.amount_cents') amount,exists(select 1 from audit a where a.item=item.id and a.event='edited') corrected from item
-          where decided>? and json_extract(payload,'$.scope')=?""",
+            """select decision,json_extract(payload,'$.amount_cents') amount,exists(select 1 from audit a where a.item=item.id and a.event='edited') or exists(select 1 from settlement_change c where c.mid=item.mid) corrected from item
+          where (decision='ignored' or state in ('verified','completed')) and decided>? and json_extract(payload,'$.scope')=?""",
             (time.time() - 180 * 86400, scope),
         )
-        if len(history) < 5 or any(
+        if len(history) < store.limits.approvals or any(
             x["decision"] != "approved" or x["corrected"] for x in history
         ):
             continue
@@ -106,7 +104,10 @@ def enrich(store, parsed, observation, rows, refs):
             t["remember"] = True
 
 
-def category(t, refs, api):
+DEFAULT_LIMITS = Limits()
+
+
+def category(t, refs, api, limits=DEFAULT_LIMITS):
     if "rules" not in refs:
         return
     t.pop("category", None)
@@ -117,6 +118,7 @@ def category(t, refs, api):
     cats = {
         x["id"]: x.get("name", "") for x in refs["categories"] if not x.get("hidden")
     }
+    uncertain = False
     for rule in refs["rules"]:
         if rule.get("actions") and all(
             a.get("op") == "link-schedule" for a in rule["actions"]
@@ -124,7 +126,8 @@ def category(t, refs, api):
             continue
         conditions = rule.get("conditions", [])
         if len(conditions) != 1 or conditions[0].get("field") != "imported_payee":
-            return
+            uncertain = True
+            continue
         c = conditions[0]
         op, v = c.get("op"), c.get("value")
         if op == "oneOf" and isinstance(v, list):
@@ -132,7 +135,8 @@ def category(t, refs, api):
         elif op == "contains" and isinstance(v, str):
             match = norm(v) in norm(raw)
         else:
-            return
+            uncertain = True
+            continue
         if match:
             for a in rule["actions"]:
                 if a.get("field") == "category":
@@ -184,7 +188,8 @@ def category(t, refs, api):
         ):
             return
         if (
-            score >= 0.95
+            not uncertain
+            and score >= limits.confidence / 100
             and len(examples) >= 3
             and examples.count(suggestion) == len(examples)
         ):
