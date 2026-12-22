@@ -1,3 +1,5 @@
+import re
+
 from fastapi.testclient import TestClient
 from test_access import link
 from test_processor import build
@@ -23,7 +25,16 @@ def setup_form(tmp_path, kinds):
     assert "form.submit()" in c.get("/access").text
     page = c.post("/access", data=token)
     assert page.status_code == 200 and "&lt;item 0&gt;" in page.text
-    return s, c, token, wakes, page.text
+    assert c.post("/access", data=token).status_code == 410
+    assert c.post(SAVE, data=dict(token, pick_0="keep")).status_code == 410
+    assert token["token"] not in page.text
+    return (
+        s,
+        c,
+        {"session": re.search('name="session" value="([^"]+)"', page.text)[1]},
+        wakes,
+        page.text,
+    )
 
 
 def test_schedule(tmp_path):
@@ -31,7 +42,7 @@ def test_schedule(tmp_path):
     assert page.count("Leave pending") == 4
     data = dict(t, pick_0="create", pick_1="keep", pick_2="later", pick_3="")
     assert c.post(SAVE, data=data).status_code == 200
-    assert c.post(SAVE, data=data).status_code == 409
+    assert c.post(SAVE, data=data).status_code == 410
     assert w == [True]
     assert [
         r["state"] for r in s.store.run("select state from proposal order by id")
@@ -41,8 +52,8 @@ def test_schedule(tmp_path):
         "pending",
         "pending",
     ]
-    assert c.post("/access", data=t).text.count("Leave pending") == 1
-    assert c.post(SAVE, data=dict(t, pick_3="keep")).status_code == 200
+    assert s.store.run("select issued from proposal where id='3'")[0]["issued"] is None
+    assert c.post(SAVE, data=dict(t, pick_3="keep")).status_code == 410
     assert not s.api.writes
 
 
@@ -61,7 +72,6 @@ def test_statement(tmp_path):
     assert c.post(SAVE, data=dict(t, pick_0="add", pick_3="keep")).status_code == 200
     s.store.run("update review_form set expires=0")
     assert c.post(SAVE, data=dict(t, pick_1="add")).status_code == 410
-    assert c.post("/access", data=t).status_code == 410
 
 
 def test_form_bound_to_recipient_and_origin(tmp_path):
@@ -71,7 +81,46 @@ def test_form_bound_to_recipient_and_origin(tmp_path):
         c.post(SAVE, data=data, headers={"Origin": "https://other.example"}).status_code
         == 403
     )
-    assert c.post(SAVE, data=dict(data, token=t["token"] + "x")).status_code == 403
+    assert c.post(SAVE, data=dict(data, session=t["session"] + "x")).status_code == 410
     s.api.env["REVIEW_TO"] = "another@example.org"
-    assert c.post(SAVE, data=data).status_code == 403
+    assert c.post(SAVE, data=data).status_code == 410
     assert not w
+
+
+def test_abandoned_form(tmp_path):
+    s, c, t, w, _ = setup_form(tmp_path, ["schedule"] * 2)
+    old = link(s)
+    s.store.run("update review_form set expires=0")
+    assert c.post(SAVE, data=dict(t, pick_0="keep")).status_code == 410
+    actions.deliver(s)
+    assert old != link(s)
+    assert c.post("/access", data={"token": old}).status_code == 410
+    assert c.post("/access", data={"token": link(s)}).status_code == 200
+
+
+def test_unopened_expiry(tmp_path, monkeypatch):
+    import time
+
+    s = build(tmp_path)
+    for key in ("a", "b"):
+        actions.offer(s.store, key, "schedule", dict(label=key))
+    before = time.time()
+    actions.deliver(s)
+    expires = s.store.run("select expires from review_form")[0]["expires"]
+    assert before + 86400 <= expires <= time.time() + 86400
+    c = TestClient(create(s), headers={"Origin": s.api.env["PUBLIC_URL"]})
+    monkeypatch.setattr(time, "time", lambda: expires)
+    assert c.post("/access", data={"token": link(s)}).status_code == 410
+
+
+def test_upgrade_retires_reusable_links(tmp_path):
+    from budget.store import Store
+
+    s, c, t, w, _ = setup_form(tmp_path, ["schedule"] * 2)
+    old = link(s)
+    s.store.run("alter table review_form drop column session")
+    s.store = Store(s.store.path, s.store.mode)
+    assert c.post("/access", data={"token": old}).status_code == 410
+    actions.deliver(s)
+    assert link(s) != old
+    assert c.post("/access", data={"token": link(s)}).status_code == 200

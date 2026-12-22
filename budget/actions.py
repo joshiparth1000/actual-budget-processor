@@ -98,7 +98,7 @@ def record(db, row, action, now):
 def deliver(s):
     from . import forms
 
-    s.store.run("delete from review_form where expires<=?", (time.time(),))
+    forms.expire(s)
     now = time.time()
     for group, title in TITLES.items():
         kinds = (
