@@ -34,9 +34,9 @@ Choose a single account per submission. Upload up to five UTF-8 CSV, OFX or QFX 
 
 ### Grouped reviews
 
-Emails with multiple recurring recommendations or statement discrepancies include one review link for up to 100 items. Open it to choose actions and save once. On the first digest cycle after 24 hours, the processor moves its verified grouped email from Inbox to Trash if the link was never opened, regardless of Gmail read status. Failed cleanup retries on subsequent cycles. Each grouped link expires after 24 hours, opens once and creates a single-use 15-minute session. Save before it expires. Skipped items and unfinished sessions receive fresh links on the next digest cycle after save or session expiry. If a selected item changed, nothing is saved. Single-item emails retain direct actions.
+Emails with multiple recurring recommendations or statement discrepancies include one review link for up to 100 items. Open it to choose actions and save once. On the first digest cycle after 24 hours, the processor moves its verified grouped email from Inbox to Trash if the link was never opened, regardless of Gmail read status. Failed cleanup retries on subsequent cycles. Each grouped link expires after 24 hours, opens once and creates a single-use 15-minute session. Save before it expires. Skipped statement items and unfinished statement sessions receive fresh links on the next digest cycle after save or session expiry. If a selected item changed, nothing is saved. Single-item emails retain direct actions.
 
-When a grouped link expires unopened, pending recurring recommendations become eligible for the next Monday review at 08:15 Phoenix time. A failed Gmail cleanup does not delay the review. Unopened statement discrepancies follow the REVIEW_DAYS reissue interval measured from the original send. Saving or timing out an opened form does not trigger unopened-email cleanup.
+Skipped recurring recommendations wait for the next Monday review at 08:15 Phoenix time. The same timing applies when a recurring review session times out or a grouped link expires unopened. A failed Gmail cleanup does not delay the review. Unopened statement discrepancies follow the REVIEW_DAYS reissue interval measured from the original send. Saving or timing out an opened form does not trigger unopened-email cleanup.
 
 ### Statement decisions
 
@@ -52,7 +52,7 @@ Approve & Remember requires five approvals within 180 days with no relevant reje
 
 ### Native schedules
 
-At 08:15 Phoenix time the service checks Actual schedules for missed observations, possible duplicate charges and changes in recurring amounts. Missing observations do not establish a failed payment. The first scan and Monday scans suggest weekly, biweekly or monthly schedules. Create Schedule always disables automatic posting. Ignore dismisses the proposal, and Remind Later defers it seven days. The Monday retry applies to expired unopened grouped reviews. Single-item schedule emails retain direct actions and do not repeat automatically. The default grace and date tolerance are three days. The fixed increase threshold is 5% and the variable threshold is 50% after six observations. Override with `SCHEDULE_GRACE_DAYS`, `SCHEDULE_TOLERANCE_DAYS`, `FIXED_INCREASE_PERCENT` and `VARIABLE_CHANGE_PERCENT`.
+At 08:15 Phoenix time the service checks Actual schedules for missed observations, possible duplicate charges and changes in recurring amounts. Missing observations do not establish a failed payment. The first scan and Monday scans suggest weekly, biweekly or monthly schedules. Create Schedule always disables automatic posting. Ignore dismisses the proposal, and Remind Later defers it seven days. Single-item schedule emails retain direct actions and do not repeat automatically. The default grace and date tolerance are three days. The fixed increase threshold is 5% and the variable threshold is 50% after six observations. Override with `SCHEDULE_GRACE_DAYS`, `SCHEDULE_TOLERANCE_DAYS`, `FIXED_INCREASE_PERCENT` and `VARIABLE_CHANGE_PERCENT`.
 
 ## Dry run
 

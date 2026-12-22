@@ -22,6 +22,12 @@ def token_for(s, key):
     return "review_" + key + "_" + hmac.digest(s.key, bound.encode(), "sha256").hex()
 
 
+def follow_up(group):
+    if group == "schedule":
+        return "Skipped recommendations return at the next Monday review at 8:15 a.m. Phoenix time."
+    return "Skipped statement items will be emailed separately."
+
+
 def send(s, group, rows):
     members = json.dumps([[r["id"], r["version"], r["kind"]] for r in rows])
     key = digest(group + members)
@@ -37,7 +43,7 @@ def send(s, group, rows):
     sent = s.reviews.message(
         "review_" + key,
         actions.TITLES[group],
-        f'{intro}<p><a href="{url}">Review {len(rows)} items together</a></p><p>Open once within 24 hours. Save within 15 minutes. Skipped items will be emailed separately.</p><ol>{labels}</ol>',
+        f'{intro}<p><a href="{url}">Review {len(rows)} items together</a></p><p>Open once within 24 hours. Save within 15 minutes. {follow_up(group)}</p><ol>{labels}</ol>',
     )
     s.store.run("update review_form set message_id=? where id=?", (sent["id"], key))
 
@@ -47,18 +53,24 @@ def monday_review(expires):
     monday = expired.replace(hour=8, minute=15, second=0, microsecond=0) + timedelta(
         days=(-expired.weekday()) % 7
     )
-    if monday < expired:
+    if monday <= expired:
         monday += timedelta(days=7)
     return monday.timestamp()
 
 
-def requeue(db, members, due=0):
+def requeue(db, members, stamp, *, unopened=False):
+    members = json.loads(members)
+    group = "schedule" if members[0][2] == "schedule" else "statement"
+    if unopened and group == "statement":
+        return group
+    due = monday_review(stamp) if group == "schedule" else 0
     # Only untouched versions from this form can receive a fresh link.
     db.executemany(
         """update proposal set version=version+1,issued=null,due=?
         where id=? and version=? and kind=? and state='pending' and issued is not null""",
-        ((due, *member) for member in json.loads(members)),
+        ((due, *member) for member in members),
     )
+    return group
 
 
 def expire(s):
@@ -70,11 +82,7 @@ def expire(s):
             (now,),
         ):
             members, session, expires = row
-            if session is not None:
-                requeue(db, members)
-            elif json.loads(members)[0][2] == "schedule":
-                # Version guards keep Gmail retries from rescheduling the same items.
-                requeue(db, members, monday_review(expires))
+            requeue(db, members, expires, unopened=session is None)
         db.execute(
             "delete from review_form where expires<=? and (session is not null or message_id is null)",
             (now,),
@@ -140,9 +148,10 @@ def render(s, token, nonce):
         rows = pending(db, form[0])
     if not rows:
         return "<h2>No decisions left on this link.</h2>"
-    title = actions.TITLES[
+    group = (
         "schedule" if next(iter(rows.values()))["kind"] == "schedule" else "statement"
-    ]
+    )
+    title = actions.TITLES[group]
     dry = "" if s.live else "<strong>Dry run · Actual will stay unchanged.</strong>"
     fields = []
     count = 0
@@ -170,7 +179,7 @@ def render(s, token, nonce):
     h1{{font-size:1.5rem}} label{{display:block;background:white;padding:1rem;margin:.75rem 0;border-radius:.7rem;overflow-wrap:anywhere}}
     select,button{{font:inherit;padding:.65rem;border:1px solid #8295aa;border-radius:.5rem;width:100%;margin-top:.5rem}}
     button{{cursor:pointer;background:#164f65;color:white}}footer{{position:sticky;bottom:0;background:#f3f6fa;padding-bottom:.6rem}}
-    </style><h1>{title}</h1>{dry}<p>Choose an action for each item you want to resolve. Save within 15 minutes. Skipped items will be sent in a fresh email.</p>
+    </style><h1>{title}</h1>{dry}<p>Choose an action for each item you want to resolve. Save within 15 minutes. {follow_up(group)}</p>
     <form method="post" action="/access/submit?review=1">
     <input type="hidden" name="session" value="{session}">{bulk}{"".join(fields)}
     <footer><button>Save selections</button></footer></form>"""
@@ -205,11 +214,12 @@ def save(s, data, wake):
         now = time.time()
         for row, action in selected:
             actions.record(db, row, action, now)
-        requeue(db, form[1])
+        group = requeue(db, form[1], now)
         db.execute("delete from review_form where id=?", (form[0],))
     for row, action in selected:
         log("proposal_decided", kind=row["kind"], action=action)
     if wake:
         wake()
     dry = "" if s.live else "<p>Dry run. Actual remains unchanged.</p>"
-    return f"<h2>Decisions saved · {len(selected)}</h2>{dry}<p>{len(rows) - len(selected)} left pending. Any remaining items will be emailed separately.</p>"
+    note = follow_up(group) if len(rows) > len(selected) else ""
+    return f"<h2>Decisions saved · {len(selected)}</h2>{dry}<p>{len(rows) - len(selected)} left pending. {note}</p>"

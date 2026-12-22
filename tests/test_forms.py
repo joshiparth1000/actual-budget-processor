@@ -40,11 +40,23 @@ def setup_form(tmp_path, kinds):
     )
 
 
-def test_schedule(tmp_path):
+def test_schedule(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 22, 12, tzinfo=ZONE).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
     s, c, t, w, page = setup_form(tmp_path, ["schedule"] * 4)
     assert page.count("Leave pending") == 4
     data = dict(t, pick_0="create", pick_1="keep", pick_2="later", pick_3="")
-    assert c.post(SAVE, data=data).status_code == 200
+    saved = c.post(SAVE, data=data)
+    assert saved.status_code == 200 and "Monday" in saved.text
+    actions.deliver(s)
+    assert len(s.api.sent) == 1
+    assert (
+        s.store.run("select due from proposal where id='2'")[0]["due"] == now + 604800
+    )
+    assert (
+        s.store.run("select due from proposal where id='3'")[0]["due"]
+        == datetime(2026, 12, 28, 8, 15, tzinfo=ZONE).timestamp()
+    )
     assert c.post(SAVE, data=data).status_code == 410
     assert w == [True]
     assert [
@@ -90,11 +102,16 @@ def test_form_bound_to_recipient_and_origin(tmp_path):
     assert not w
 
 
-def test_abandoned_form(tmp_path):
+def test_abandoned_form(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 22, 12, tzinfo=ZONE).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
     s, c, t, w, _ = setup_form(tmp_path, ["schedule"] * 2)
     old = link(s)
-    s.store.run("update review_form set expires=0")
+    now += 901
     assert c.post(SAVE, data=dict(t, pick_0="keep")).status_code == 410
+    actions.deliver(s)
+    assert len(s.api.sent) == 1
+    now = datetime(2026, 12, 28, 8, 15, tzinfo=ZONE).timestamp()
     actions.deliver(s)
     assert old != link(s)
     assert c.post("/access", data={"token": old}).status_code == 410
@@ -191,3 +208,22 @@ def test_weekly_retry_only_pending_schedule_members(tmp_path):
     s.store.run("update review_form set expires=0")
     forms.expire(s)
     assert s.store.run("select id from proposal where issued is null") == [dict(id="b")]
+
+
+def test_save_all_pending_at_monday_cutoff(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 28, 8, 15, tzinfo=ZONE).timestamp()
+    monkeypatch.setattr(time, "time", lambda: now)
+    s, c, t, _, _ = setup_form(tmp_path, ["schedule"] * 2)
+    assert c.post(SAVE, data=t).status_code == 200
+    actions.deliver(s)
+    assert len(s.api.sent) == 1
+    now += 604800
+    actions.deliver(s)
+    assert len(s.api.sent) == 2
+
+
+def test_statement_skips_still_reissued(tmp_path):
+    s, c, t, _, _ = setup_form(tmp_path, ["missing"] * 2)
+    assert c.post(SAVE, data=t).status_code == 200
+    actions.deliver(s)
+    assert len(s.api.sent) == 2
