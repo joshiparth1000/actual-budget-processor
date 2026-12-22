@@ -954,3 +954,52 @@ def test_dry_cleanup_retry(tmp_path, monkeypatch):
         and not s.api.posts
         and not s.store.outstanding_notices()
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["read", "unread", "archived", "wrong_link", "wrong_subject", "missing_sent"],
+)
+def test_expired_form_guard(case, monkeypatch):
+    api = Clients(
+        dict(BUDGET_ID="test", MODE="dry-run", PUBLIC_URL="https://example.org"), None
+    )
+    token = "review_" + "b" * 89
+    subject = "[DRY RUN] Recurring transaction recommendations"
+    msg = EmailMessage()
+    msg["Subject"] = subject if case != "wrong_subject" else "Other"
+    msg.set_content(
+        f'<a href="https://example.org/access#{token}">Review</a>', subtype="html"
+    )
+    labels = {"INBOX", "SENT"}
+    if case == "archived":
+        labels.remove("INBOX")
+    if case == "unread":
+        labels.add("UNREAD")
+    if case == "missing_sent":
+        labels.remove("SENT")
+    calls = []
+
+    def request(path, method, **kw):
+        calls.append((path, method))
+        return dict(
+            id="form",
+            threadId="thread",
+            internalDate="0",
+            labelIds=list(labels),
+            raw=base64.urlsafe_b64encode(msg.as_bytes()).decode(),
+        )
+
+    monkeypatch.setattr(api, "_gmail_request", request)
+    if case in ("wrong_subject", "wrong_link", "missing_sent"):
+        with pytest.raises(PermissionError):
+            api.trash_expired_form(
+                "form", subject, token + "x" if case == "wrong_link" else token
+            )
+    else:
+        assert api.trash_expired_form("form", subject, token) == (
+            "already_out_of_inbox" if case == "archived" else "trashed"
+        )
+    assert calls == [("messages/form", "GET")] + (
+        [("messages/form/trash", "POST")] if case in ("read", "unread") else []
+    )

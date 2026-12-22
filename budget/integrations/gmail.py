@@ -124,9 +124,42 @@ class Gmail(Transport):
                 raise
 
     def trash_dry_review(self, mid, source, approve, deny):
-        """Only this verified path may trash a dry-run message."""
+        """Verify both signed transaction actions before cleanup."""
         if self.live or self.env.get("MODE", "dry-run") != "dry-run" or mid == source:
             raise PermissionError("Invalid dry-run notice")
+
+        def verified(message):
+            return (
+                message["subject"].startswith("[DRY RUN] ")
+                and approve
+                and deny
+                and approve != deny
+                and all(
+                    "token=" + token + "&" in message["html"]
+                    for token in (approve, deny)
+                )
+            )
+
+        return self._trash_verified(mid, verified)
+
+    def trash_expired_form(self, mid, subject, token):
+        if not token.startswith("review_") or (
+            not self.live
+            and (
+                self.env.get("MODE", "dry-run") != "dry-run"
+                or not subject.startswith("[DRY RUN] ")
+            )
+        ):
+            raise PermissionError("Invalid grouped notice")
+        url = self.env["PUBLIC_URL"].rstrip("/") + "/access#" + token
+        return self._trash_verified(
+            mid,
+            lambda message: (
+                message["subject"] == subject and f'href="{url}"' in message["html"]
+            ),
+        )
+
+    def _trash_verified(self, mid, verified):
         path = "messages/" + segment(mid)
         try:
             raw = self.gmail(path, params={"format": "raw"})
@@ -136,16 +169,7 @@ class Gmail(Transport):
             if "TRASH" in labels or "INBOX" not in labels:
                 return "already_out_of_inbox"
             message = decode(raw)
-            if not (
-                message["subject"].startswith("[DRY RUN] ")
-                and approve
-                and deny
-                and approve != deny
-                and all(
-                    "token=" + token + "&" in message["html"]
-                    for token in (approve, deny)
-                )
-            ):
+            if not verified(message):
                 raise PermissionError("Unverified review content")
             self._gmail_request(path + "/trash", "POST")
             return "trashed"

@@ -124,3 +124,29 @@ def test_upgrade_retires_reusable_links(tmp_path):
     actions.deliver(s)
     assert link(s) != old
     assert c.post("/access", data={"token": link(s)}).status_code == 200
+
+
+def test_cleanup_retry(tmp_path):
+    s = build(tmp_path)
+    for key in ("a", "b"):
+        actions.offer(s.store, key, "schedule", dict(label=key))
+    actions.deliver(s)
+    calls = []
+
+    def cleanup(mid, subject, token):
+        calls.append((mid, subject, token))
+        if len(calls) == 1:
+            raise TimeoutError
+        return "trashed"
+
+    s.api.trash_expired_form = cleanup
+    actions.deliver(s)
+    assert not calls
+    s.store.run("update review_form set expires=0")
+    for _ in range(3):
+        actions.deliver(s)
+    assert (
+        calls == [(f"notice-{len(s.api.sent)}", s.api.sent[-1]["Subject"], link(s))] * 2
+    )
+    assert not s.store.run("select * from review_form")
+    assert not s.store.run("select * from proposal where decision is not null")

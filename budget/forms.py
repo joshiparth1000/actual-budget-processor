@@ -32,11 +32,12 @@ def send(s, group, rows):
         "<li>" + escape(json.loads(r["payload"])["label"]) + "</li>" for r in rows
     )
     intro = "" if s.live else "<p>Dry run. No changes to Actual.</p>"
-    s.reviews.message(
+    sent = s.reviews.message(
         "review_" + key,
         actions.TITLES[group],
         f'{intro}<p><a href="{url}">Review {len(rows)} items together</a></p><p>Open once within 24 hours. Save within 15 minutes. Skipped items will be emailed separately.</p><ol>{labels}</ol>',
     )
+    s.store.run("update review_form set message_id=? where id=?", (sent["id"], key))
 
 
 def requeue(db, members):
@@ -57,7 +58,28 @@ def expire(s):
             (now,),
         ):
             requeue(db, row[0])
-        db.execute("delete from review_form where expires<=?", (now,))
+        db.execute(
+            "delete from review_form where expires<=? and (session is not null or message_id is null)",
+            (now,),
+        )
+        expired = db.execute(
+            "select id,message_id,members from review_form where expires<=? and session is null",
+            (now,),
+        ).fetchall()
+    for key, mid, members in expired:
+        try:
+            group = (
+                "schedule" if json.loads(members)[0][2] == "schedule" else "statement"
+            )
+            subject = ("" if s.live else "[DRY RUN] ") + actions.TITLES[group]
+            result = s.api.trash_expired_form(mid, subject, token_for(s, key))
+            s.store.run(
+                "delete from review_form where id=? and message_id=? and session is null and expires<=?",
+                (key, mid, now),
+            )
+            log("expired_form_cleaned", kind=group, result=result)
+        except Exception as exc:
+            log("expired_form_cleanup_failed", error=type(exc).__name__)
 
 
 def pending(db, members):
