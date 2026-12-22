@@ -67,9 +67,7 @@ def decide(s, token, action):
             or not hmac.compare_digest(signed(s, row, action), token)
         ):
             return False
-        state = {"keep": "ignored", "later": "pending"}.get(action, "queued")
         if action == "bulk":
-            state = "accepted"
             members = json.loads(row["payload"])["members"]
             for member, version in members:
                 if not db.execute(
@@ -82,15 +80,25 @@ def decide(s, token, action):
                     "update proposal set state='queued',decision='bulk',decided=?,version=version+1 where id=? and version=?",
                     (now, member, version),
                 )
-        db.execute(
-            "update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=? where id=?",
-            (state, now + 604800 if action == "later" else now, action, now, key),
-        )
+        record(db, row, action, now)
     log("proposal_decided", kind=row["kind"], action=action)
     return True
 
 
+def record(db, row, action, now):
+    state = {"keep": "ignored", "later": "pending", "bulk": "accepted"}.get(
+        action, "queued"
+    )
+    db.execute(
+        "update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=? where id=?",
+        (state, now + 604800 if action == "later" else now, action, now, row["id"]),
+    )
+
+
 def deliver(s):
+    from . import forms
+
+    s.store.run("delete from review_form where expires<=?", (time.time(),))
     now = time.time()
     for group, title in TITLES.items():
         kinds = (
@@ -106,7 +114,7 @@ def deliver(s):
             continue
         content = ["<p>Dry run. No changes to Actual.</p>" if not s.live else ""]
         identity = []
-        eligible = []
+        ready = []
         for row in rows:
             if row["issued"]:
                 changed = s.store.run(
@@ -117,42 +125,26 @@ def deliver(s):
                     continue
                 row = changed[0]
             identity.append((row["id"], row["version"]))
-            payload = json.loads(row["payload"])
-            bulk = row["kind"] == "missing" and payload.get("bank_id")
-            if bulk:
-                eligible.append((row["id"], row["version"]))
-            content.append(
-                "<p>"
-                + escape(payload["label"])
-                + (" · eligible for bulk import" if bulk else "")
-                + "</p>"
-            )
-            for action, label in CHOICES[row["kind"]].items():
-                url = (
-                    s.api.env["PUBLIC_URL"].rstrip("/")
-                    + "/webhook/activebudget-review-confirm?token="
-                    + signed(s, row, action)
-                    + "&amp;decision="
-                    + action
-                )
-                content.append(f'<a href="{url}">{label}</a> ')
-        if len(eligible) > 1:
-            key = digest("bulk/" + str(eligible))
-            offer(s.store, key, "batch", dict(members=eligible))
-            batch = s.store.run("select * from proposal where id=?", (key,))[0]
-            identity.append((key, batch["version"]))
-            url = (
-                s.api.env["PUBLIC_URL"].rstrip("/")
-                + "/webhook/activebudget-review-confirm?token="
-                + signed(s, batch, "bulk")
-                + "&amp;decision=bulk"
-            )
-            content.append(
-                f'<p><a href="{url}">Approve {len(eligible)} eligible missing imports</a></p>'
-            )
-        if not identity:
+            ready.append(row)
+        if not ready:
             continue
-        s.reviews.message(digest(str(identity)), title, "".join(content))
+        if len(ready) > 1 and CHOICES[ready[0]["kind"]]:
+            forms.send(s, group, ready)
+        else:
+            for row in ready:
+                content.append(
+                    "<p>" + escape(json.loads(row["payload"])["label"]) + "</p>"
+                )
+                for action, label in CHOICES[row["kind"]].items():
+                    url = (
+                        s.api.env["PUBLIC_URL"].rstrip("/")
+                        + "/webhook/activebudget-review-confirm?token="
+                        + signed(s, row, action)
+                        + "&amp;decision="
+                        + action
+                    )
+                    content.append(f'<a href="{url}">{label}</a> ')
+            s.reviews.message(digest(str(identity)), title, "".join(content))
         with closing(s.store.connect()) as db, db:
             db.executemany(
                 "update proposal set issued=?,state=case when kind='exception' then 'sent' else state end where id=? and version=? and state='pending'",

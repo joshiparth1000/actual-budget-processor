@@ -234,6 +234,16 @@ def test_bulk_requires_unmodified_members(tmp_path, stale):
     ):
         actions.offer(s.store, key, kind, p)
     actions.deliver(s)
+    # Simulate an already-issued legacy bulk link.
+    members = [
+        (r["id"], r["version"])
+        for r in s.store.run("select * from proposal")
+        if json.loads(r["payload"]).get("bank_id")
+    ]
+    actions.offer(s.store, "legacy", "batch", dict(members=members))
+    s.store.run(
+        "update proposal set issued=(select max(issued) from proposal) where kind='batch'"
+    )
     batch = s.store.run("select * from proposal where kind='batch'")[0]
     token = actions.signed(s, batch, "bulk")
     if stale:

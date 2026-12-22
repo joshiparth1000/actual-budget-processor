@@ -73,7 +73,7 @@ def create(service, lifespan=None, wake=None):
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "strict-origin",
                 "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'",
+                "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'",
             }
         )
         return response

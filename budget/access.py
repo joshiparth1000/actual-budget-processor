@@ -15,7 +15,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import rules, statements
+from . import forms, rules, statements
 from .log import log
 from .models import Transaction
 
@@ -112,13 +112,18 @@ def mount(app, s, wake):
     @app.get("/access", response_class=HTMLResponse)
     def landing(request: Request):
         return f"""<form method="post"><input type="hidden" name="token"><button>Continue securely</button></form>
-        <script nonce="{request.state.nonce}">const form=document.forms[0];form.elements.token.value=location.hash.slice(1);history.replaceState(null,'','/access');</script>"""
+        <script nonce="{request.state.nonce}">const form=document.forms[0];form.elements.token.value=location.hash.slice(1);history.replaceState(null,'','/access');if(form.elements.token.value.startsWith('review_')) form.submit();</script>"""
 
     @app.post("/access", response_class=HTMLResponse)
     async def exchange(request: Request):
         guard(request, 512)
         async with request.form(max_fields=1, max_files=0) as form:
-            return await run_in_threadpool(open_form, form.get("token", ""))
+            token = form.get("token", "")
+            if token.startswith("review_"):
+                return await run_in_threadpool(
+                    forms.render, s, token, request.state.nonce
+                )
+            return await run_in_threadpool(open_form, token)
 
     def open_form(token):
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
@@ -165,6 +170,12 @@ def mount(app, s, wake):
 
     @app.post("/access/submit", response_class=HTMLResponse)
     async def submit(request: Request):
+        if "review" in request.query_params:
+            guard(request, 32768)
+            async with request.form(max_fields=101, max_files=0) as form:
+                if len(form.multi_items()) != len(form):
+                    raise HTTPException(400)
+                return await run_in_threadpool(forms.save, s, dict(form), wake)
         guard(request, 5100000)
         async with request.form(max_files=5, max_fields=8, max_part_size=2048) as form:
             session = form.get("session", "")

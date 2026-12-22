@@ -34,7 +34,9 @@ Choose a single account per submission. Upload up to five UTF-8 CSV, OFX or QFX 
 
 ### Statement decisions
 
-One email groups discrepancies, up to 100 per message. Matching uses the bank identifier first, then a unique normalized imported payee, signed amount and date within three days on the same account. Ambiguous matches require investigation. Select Import, Keep Actual or Defer for a missing entry. Only missing entries with bank IDs are eligible for bulk approval. The batch expires if any included decision changes. Bulk approval queues separate rechecked operations, so a conflict can block an individual entry.
+Emails with multiple recurring recommendations or statement discrepancies include one review link for up to 100 items. Open it to choose actions and save once. Items default to Leave pending and can be revisited through the same link until it expires. If any selected item has changed, nothing is saved. Reopen the email link to refresh the list. Single-item emails retain direct actions.
+
+Matching uses the bank identifier first, then a unique normalized imported payee, signed amount and date within three days on the same account. Ambiguous matches require investigation. Select Import, Keep Actual or Defer for a missing entry. Only missing entries with bank IDs are eligible for bulk approval. Select eligible imports fills the corresponding choices for review before saving. Bulk approval queues separate rechecked operations, so a conflict can block an individual entry.
 
 Corrections require approval and update only the amount. The writer checks the target ID, previous amount and protection flags again. Transfers, splits and locked or reconciled entries are ineligible. Changed or conflicting matches return for investigation. The processor never deletes ledger entries. Actual remains responsible for final reconciliation and locking.
 

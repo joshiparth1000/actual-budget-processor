@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,s
 CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
 CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS statement_file(account TEXT,hash TEXT,stamp REAL,PRIMARY KEY(account,hash));
+CREATE TABLE IF NOT EXISTS review_form(id TEXT PRIMARY KEY,members TEXT,expires REAL);
 CREATE TABLE IF NOT EXISTS access(hash TEXT PRIMARY KEY,purpose TEXT,item INTEGER REFERENCES item(id),created REAL,expires REAL,session TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS finance_retry(item INTEGER PRIMARY KEY REFERENCES item(id),attempts INTEGER,due REAL);
 CREATE TABLE IF NOT EXISTS remember_request(item INTEGER PRIMARY KEY REFERENCES item(id),scope TEXT);
