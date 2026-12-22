@@ -158,6 +158,9 @@ def test_one_click(tmp_path, live, choice, monkeypatch):
     assert len(s.api.sent) == 1
     s.store.run("update notice set sent=sent-7201")
     s.notify()
+    assert len(s.api.sent) == 1
+    s.store.run("update notice set sent=sent-14400")
+    s.notify()
     assert len(s.api.sent) == 2 and "Reminder:" in s.api.sent[-1]["subject"]
     decision(s, choice)
     s.notify()
@@ -1003,3 +1006,56 @@ def test_expired_form_guard(case, monkeypatch):
     assert calls == [("messages/form", "GET")] + (
         [("messages/form/trash", "POST")] if case in ("read", "unread") else []
     )
+
+
+def test_reminder_intervals_and_buttons(tmp_path, monkeypatch):
+    import time
+    from datetime import datetime
+
+    now = (
+        datetime.now(rules.ZONE)
+        .replace(hour=9, minute=0, second=0, microsecond=0)
+        .timestamp()
+        + 86400
+    )
+    start = now
+    monkeypatch.setattr(time, "time", lambda: now)
+    s = build(tmp_path, False, [dict(TX, requires_review=True)])
+    for hours, total in [
+        (2, 1),
+        (6, 2),
+        (23, 2),
+        (24, 3),
+        (48, 3),
+        (71, 3),
+        (72, 4),
+        (96, 4),
+        (120, 5),
+    ]:
+        now = start + hours * 3600
+        s.notify()
+        assert len(s.api.sent) == total
+    for msg in s.api.sent:
+        body = msg.get_content()
+        assert "Wait for Statement" in body and "Edit &amp; Approve" in body
+        assert all("decision=" + k not in body for k in ("day", "two_days", "week"))
+
+
+def test_reminder_quiet_hours(tmp_path, monkeypatch):
+    import time
+    from datetime import datetime
+
+    now = (
+        datetime.now(rules.ZONE)
+        .replace(hour=16, minute=0, second=0, microsecond=0)
+        .timestamp()
+        + 86400
+    )
+    monkeypatch.setattr(time, "time", lambda: now)
+    s = build(tmp_path, False, [dict(TX, requires_review=True)])
+    now += 6 * 3600
+    s.notify()
+    assert len(s.api.sent) == 1
+    now += 9 * 3600
+    s.notify()
+    assert len(s.api.sent) == 2

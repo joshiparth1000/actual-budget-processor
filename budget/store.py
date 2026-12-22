@@ -579,9 +579,9 @@ class Store:
                     (item,),
                 ).fetchone()
                 due = (
-                    first + [0, 7200, 21600, 86400][count]
-                    if count <= 3
-                    else last["sent"] + 86400
+                    first + (6 if count == 1 else 24) * 3600
+                    if count <= 2
+                    else last["sent"] + 48 * 3600
                 )
                 if not (pause and last["id"] <= pause["through"]) and now < max(
                     due, last["sent"] + 7200
@@ -658,6 +658,7 @@ class Store:
         return bool(row)
 
 
+# Honor timed snoozes signed before the buttons were retired.
 DEFER = {"day": 86400, "two_days": 172800, "week": 604800, "statement": None}
 
 

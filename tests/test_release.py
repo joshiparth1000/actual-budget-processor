@@ -106,7 +106,7 @@ def test_no_unrequested_schedule_repeat(tmp_path):
 
 def test_partial_upload_does_not_release_reviews(tmp_path):
     s = build(tmp_path, False, [dict(TX, requires_review=True)])
-    decision(s, 5)
+    decision(s, 2)
     c = TestClient(create(s), headers={"origin": s.api.env["PUBLIC_URL"]})
     for full in (False, True):
         s.store.run("update access set created=created-61")

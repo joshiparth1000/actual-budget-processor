@@ -11,7 +11,7 @@ Published version 4c23e7f8-e001-4202-a5ce-e5bd2c9a5fcc. This is a migration desi
 
 ## Intentional Python differences
 
-Python combines discovery and ingestion every five minutes and queues live decisions immediately on the single worker. Reminder and clearing schedules are unchanged. Python cleans individual review messages, including reminders, and waits for all transactions before trashing a source message. Verified imports survive cleanup retries. The behavior contract above describes the original n8n baseline.
+Python combines discovery and ingestion every five minutes and queues live decisions immediately on the single worker. Python checks reminders every quarter hour, targeting 6 and 24 hours after the initial transaction review and every 48 hours thereafter, with Phoenix quiet hours from 22:00 to 07:00. Clearing remains unchanged. Python cleans individual review messages, including reminders, and waits for all transactions before trashing a source message. Verified imports survive cleanup retries. The behavior contract above describes the original n8n baseline.
 
 ## Node inventory
 Numbers are zero-based export positions. Branches are in output order, with true before false. AI links are marked separately.
