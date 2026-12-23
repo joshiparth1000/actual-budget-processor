@@ -14,3 +14,4 @@ budget/receipt_ui/*
 !budget/receipt_ui/receipt.js
 !budget/receipt_ui/receipt.css
 !budget/receipt_ui/pages.js
+!budget/receipt_ui/review.js

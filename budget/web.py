@@ -6,10 +6,12 @@ import time
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException
 
-from . import actions, receipt_web
+from . import actions, pages, receipt_web
 from .access import mount
 from .metrics import metrics
 from .store import DEFER
@@ -53,6 +55,18 @@ def create(service, lifespan=None, wake=None):
         service.store.run("select 1 from work limit 1")
         return {"ok": True}
 
+    @app.exception_handler(HTTPException)
+    async def review_error(request, exc):
+        if request.url.path in ("/access", "/access/submit", "/upload"):
+            message = {
+                "Gone": "Open a fresh link from the latest review email.",
+                "Forbidden": "Use the original email link in your browser.",
+                "Conflict": "This review has already changed.",
+                "Request Entity Too Large": "Choose smaller files and try again.",
+            }.get(str(exc.detail), exc.detail)
+            return HTMLResponse(html.escape(str(message)), exc.status_code)
+        return await http_exception_handler(request, exc)
+
     @app.middleware("http")
     async def security(request, call_next):
         if (
@@ -66,21 +80,30 @@ def create(service, lifespan=None, wake=None):
             re.IGNORECASE,
         ):
             return HTMLResponse("", 403)
+        nonce = secrets.token_urlsafe(22)
+        request.state.nonce = nonce
         if request.method == "POST" and request.headers.get("origin") not in (
             None,
             service.api.env["PUBLIC_URL"].rstrip("/"),
             "https://budget.pajos.us",
         ):
-            return HTMLResponse("Invalid origin", 403)
-        nonce = secrets.token_urlsafe(22)
-        request.state.nonce = nonce
-        response = await call_next(request)
+            response = pages.page(request, service.live, "Invalid origin", 403)
+        else:
+            response = await call_next(request)
+            if request.url.path in (
+                "/upload",
+                "/access",
+                "/access/submit",
+                "/webhook/activebudget-review-confirm",
+                decision_path,
+            ):
+                response = await pages.styled(request, service.live, response)
         response.headers.update(
             {
                 "Cache-Control": "no-store",
                 "Referrer-Policy": "strict-origin",
                 "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'",
+                "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
             }
         )
         if request.url.path == "/receipts" or request.url.path.startswith("/receipts/"):
@@ -145,12 +168,11 @@ def create(service, lifespan=None, wake=None):
         label = {"approved": "Approve", "ignored": "Deny"}.get(
             action, action.replace("_", " ").title()
         )
-        return f"""<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">
-  <h2>Recording review decision...</h2>
+        return f"""<h2>Recording review decision...</h2>
   <form method="post" action="/webhook/activebudget-review-decision">
   <input type="hidden" name="token" value="{html.escape(token)}">
   <input type="hidden" name="decision" value="{action}">
-  <button type="submit">{label} this transaction</button></form>
+  <button class="primary" type="submit">{label} this transaction</button></form>
   <script nonce="{request.state.nonce}">history.replaceState(null, '', '{decision_path}');
   document.forms[0].submit()</script>
   <noscript>Press the button above to finish.</noscript>"""

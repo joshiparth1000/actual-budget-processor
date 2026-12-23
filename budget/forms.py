@@ -134,7 +134,7 @@ def session_hash(s, session):
     ).hex()
 
 
-def render(s, token, nonce):
+def render(s, token):
     key = token[7:31]
     if not token.isascii() or not hmac.compare_digest(token, token_for(s, key)):
         raise HTTPException(403, "Invalid review link.")
@@ -174,24 +174,17 @@ def render(s, token, nonce):
             for a, label in actions.CHOICES[row["kind"]].items()
         )
         fields.append(
-            f'<label>{escape(p["label"])}<select {attr} name="pick_{escape(row["id"])}"><option value="">Leave pending</option>{options}</select></label>'
+            f'<section class="choice"><label>{escape(p["label"])}<select {attr} name="pick_{escape(row["id"])}"><option value="">Leave pending</option>{options}</select></label></section>'
         )
     bulk = (
         ""
         if count < 2
-        else f"""<button type="button" id="bulk">Select {count} eligible imports</button>
-    <script nonce="{nonce}">document.getElementById('bulk').onclick=()=>document.querySelectorAll('[data-import]').forEach(x=>x.value='add')</script>"""
+        else f'<button type="button" id="bulk">Select {count} eligible imports</button>'
     )
-    return f"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>{title}</title><style nonce="{nonce}">
-    body{{max-width:42rem;margin:auto;padding:1rem;font:16px/1.5 system-ui;color:#152e43;background:#f3f6fa}}
-    h1{{font-size:1.5rem}} label{{display:block;background:white;padding:1rem;margin:.75rem 0;border-radius:.7rem;overflow-wrap:anywhere}}
-    select,button{{font:inherit;padding:.65rem;border:1px solid #8295aa;border-radius:.5rem;width:100%;margin-top:.5rem}}
-    button{{cursor:pointer;background:#164f65;color:white}}footer{{position:sticky;bottom:0;background:#f3f6fa;padding-bottom:.6rem}}
-    </style><h1>{title}</h1>{dry}<p>Choose an action for each item you want to resolve. Save within 15 minutes. {follow_up(group)}</p>
+    return f"""<h1>{escape(title)}</h1>{dry}<p>Choose an action for each item. Save within 15 minutes. {follow_up(group)}</p>
     <form method="post" action="/access/submit?review=1">
     <input type="hidden" name="session" value="{session}">{bulk}{"".join(fields)}
-    <footer><button>Save selections</button></footer></form>"""
+    <footer><button class="primary">Save selections</button></footer></form>"""
 
 
 def save(s, data, wake):
@@ -216,7 +209,7 @@ def save(s, data, wake):
                 or action not in actions.CHOICES[row["kind"]]
             ):
                 return HTMLResponse(
-                    "Nothing saved. An item changed or a choice was invalid. Go back and leave changed items pending.",
+                    "Nothing saved. An item changed or a choice was invalid. Leave changed items pending and try again.",
                     409,
                 )
             selected.append((row, action))

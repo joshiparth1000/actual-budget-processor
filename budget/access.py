@@ -120,7 +120,7 @@ def mount(app, s, wake):
 
     @app.get("/upload", response_class=HTMLResponse)
     def upload():
-        return '<h2>Statement upload</h2><form method="post"><button>Request upload link</button></form>'
+        return '<h1>Compare statements</h1><section><h2>Open a private session</h2><p>Get a single-use link in your review inbox to compare your bank statement with Actual.</p><form method="post"><button class="primary">Email me a link</button></form></section>'
 
     @app.post("/upload", response_class=HTMLResponse)
     async def request_link(request: Request):
@@ -134,9 +134,8 @@ def mount(app, s, wake):
         return "Check the review mailbox. Requests are limited to one per minute and five per hour."
 
     @app.get("/access", response_class=HTMLResponse)
-    def landing(request: Request):
-        return f"""<form method="post"><input type="hidden" name="token"><button>Continue securely</button></form>
-        <script nonce="{request.state.nonce}">const form=document.forms[0];form.elements.token.value=location.hash.slice(1);history.replaceState(null,'','/access');if(form.elements.token.value.startsWith('review_')) form.submit();</script>"""
+    def landing():
+        return '<section id="opening" role="status"><h2>Opening your review…</h2><noscript>Enable JavaScript and reopen the email link.</noscript></section>'
 
     @app.post("/access", response_class=HTMLResponse)
     async def exchange(request: Request):
@@ -144,9 +143,7 @@ def mount(app, s, wake):
         async with request.form(max_fields=1, max_files=0) as form:
             token = form.get("token", "")
             if token.startswith("review_"):
-                return await run_in_threadpool(
-                    forms.render, s, token, request.state.nonce
-                )
+                return await run_in_threadpool(forms.render, s, token)
             return await run_in_threadpool(open_form, token)
 
     def open_form(token):
@@ -174,23 +171,19 @@ def mount(app, s, wake):
         if row["purpose"] == "upload":
             return (
                 prefix
-                + f"""<h2>Compare statements</h2><label>Account <select name="account"><option value="">Use previously confirmed OFX/QFX account</option>{options(refs["accounts"])}</select></label>
-            <p>Select an account for CSV or the first upload from a bank account. This confirms the mapping. Choose up to five files from this account, each under 1 MB. Use OFX, QFX or CSV with Date, Amount and Description columns. Expenses must be negative.</p>
-            <p>Optional for a complete statement only. Enter both coverage dates to flag unmatched Actual entries. Enter the signed net total to validate the file.</p>
-            <label>From <input type="date" name="start"></label><label>Through <input type="date" name="end"></label><label>Net total <input name="net"></label>
-            <input required multiple type="file" name="files" accept=".csv,.ofx,.qfx"><button>Compare with Actual</button></form>"""
+                + f"""<h1>Compare statements</h1><p>Choose a bank account and upload your statement within 15 minutes.</p>
+            <section><h2>Statement details</h2>
+            <label>Account<select name="account"><option value="">Use previously confirmed OFX/QFX account</option>{options(refs["accounts"])}</select></label>
+            <p class="hint">For CSV files, select an account. This confirms the account mapping.</p>
+            <label>Statement files<input required multiple type="file" name="files" accept=".csv,.ofx,.qfx"></label>
+            <p class="hint">Choose up to five files under 1 MB each. CSV files need Date, Amount and Description columns. Use negative amounts for expenses.</p></section>
+            <section><details><summary>Check a complete statement (optional)</summary>
+            <div class="grid"><label>Start date<input type="date" name="start"></label><label>End date<input type="date" name="end"></label></div>
+            <label>Signed net total<input name="net"></label>
+            <p class="hint">Enter both dates to flag unmatched entries. Add a total to verify the file.</p></details></section>
+            <button class="primary">Compare with Actual</button></form>"""
             )
-        t = json.loads(row["payload"])
-        amount = "" if t["amount_cents"] is None else f"{t['amount_cents'] / 100:.2f}"
-        return (
-            prefix
-            + f"""<h2>Edit transaction</h2>
-        <label>Merchant <input required name="merchant" maxlength="180" value="{html.escape(t["merchant"])}"></label>
-        <label>Signed amount <input required name="amount" value="{amount}"></label>
-        <label>Date <input required type="date" name="date" value="{html.escape(t["date"] or "")}"></label>
-        <label>Category <select name="category"><option value="">Uncategorized</option>{options(refs["categories"], t["category"])}</select></label>
-        <label>Notes <input name="notes" maxlength="500"></label><button>Edit &amp; Approve{" (dry run)" if not s.live else ""}</button></form>"""
-        )
+        return edit_form(prefix, json.loads(row["payload"]), refs, s.live)
 
     @app.post("/access/submit", response_class=HTMLResponse)
     async def submit(request: Request):
@@ -224,7 +217,9 @@ def mount(app, s, wake):
                         form.get("end", ""),
                         form.get("net", ""),
                     )
-                if any(not isinstance(v, str) for _, v in form.multi_items()):
+                if len(form.multi_items()) != len(form) or any(
+                    not isinstance(v, str) for _, v in form.multi_items()
+                ):
                     raise ValueError
                 return await run_in_threadpool(edit, row, session, form)
             except (ValueError, KeyError, csv.Error, OverflowError) as exc:
@@ -365,9 +360,18 @@ def mount(app, s, wake):
         ):
             raise ValueError
         t["imported_payee"] = t.get("imported_payee") or t["merchant"]
+        amount = statements.cents(form["amount"])
+        if "direction" in form:
+            if form["direction"] not in ("expense", "income") or amount <= 0:
+                raise HTTPException(
+                    422,
+                    "Choose Expense or Income and enter an amount greater than zero without a sign.",
+                )
+            if form["direction"] == "expense":
+                amount = -amount
         t.update(
             merchant=merchant,
-            amount_cents=statements.cents(form["amount"]),
+            amount_cents=amount,
             date=form["date"],
             category=form.get("category") or None,
             user_notes=notes,
@@ -431,7 +435,52 @@ def mount(app, s, wake):
         if wake:
             wake()
         return (
-            "Edited and queued for approval."
+            "<h2>Transaction approved</h2><p>Your edited transaction is queued for processing.</p>"
             if s.live
-            else "Dry run. Edited approval recorded. Your budget is unchanged."
+            else "<h2>Edited approval recorded</h2><p>Your budget is unchanged. You can close this tab.</p>"
         )
+
+
+def edit_form(prefix, t, refs, live):
+    escape = html.escape
+    account = next(
+        (a["name"] for a in refs["accounts"] if a["id"] == t["account"]),
+        "Unknown account",
+    )
+    cents = t["amount_cents"]
+    amount = "" if cents is None else f"{abs(cents) / 100:.2f}"
+    display = (
+        "Amount missing"
+        if cents is None
+        else f"{'−' if cents < 0 else '+'}${abs(cents) / 100:,.2f}"
+    )
+    reason = escape(t.get("review_reason") or "")
+    reason = f'<p class="notice">{reason}</p>' if reason else ""
+    choices = options(
+        sorted(refs["categories"], key=lambda x: (x.get("name") or x["id"]).casefold()),
+        t["category"],
+    )
+    day = escape(t["date"] or "")
+    merchant = escape(t["merchant"])
+    dry = "" if live else " Your budget will stay unchanged."
+    return (
+        prefix
+        + f"""<h1>Edit transaction</h1>
+    <p>Check the details and approve within 15 minutes.{dry}</p>
+    <section class="summary"><p>Original transaction · {escape(account)}</p>
+    <h2>{merchant or "Unknown merchant"}</h2><div class="pair"><strong>{display}</strong><span>{day}</span></div></section>
+    {reason}
+    <section><h2>Transaction details</h2>
+    <label>Merchant<input name="merchant" required maxlength="180" value="{merchant}" autocomplete="off"></label>
+    <fieldset class="direction"><legend>Transaction type</legend><div>
+    <label><input type="radio" name="direction" required value="expense" {"checked" if cents and cents < 0 else ""}><span>Expense</span></label>
+    <label><input type="radio" name="direction" required value="income" {"checked" if cents and cents > 0 else ""}><span>Income</span></label>
+    </div></fieldset>
+    <div class="grid">
+    <label>Amount<span class="amount"><b aria-hidden="true">$</b><input name="amount" required inputmode="decimal" pattern="[0-9]{{1,10}}([.][0-9]{{1,2}})?" title="Enter a positive amount with up to two decimal places" value="{amount}"></span></label>
+    <label>Date<input name="date" type="date" required value="{day}"></label></div>
+    <label>Category<select name="category"><option value="">Uncategorized</option>{choices}</select></label>
+    <label>Notes (optional)<input name="notes" maxlength="500" value="{escape(t.get("user_notes") or "")}" placeholder="Add a note"></label>
+    </section><button class="primary">{"Approve changes" if live else "Approve changes · Dry run"}</button>
+    <p class="hint">To leave this transaction pending, close this tab without approving.</p></form>"""
+    )

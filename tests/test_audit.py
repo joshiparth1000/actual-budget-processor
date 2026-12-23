@@ -146,7 +146,7 @@ def test_open_during_interrupted_delivery(tmp_path, monkeypatch):
 
     def interrupt(identifier, *args):
         key = identifier.removeprefix("review_")
-        forms.render(s, forms.token_for(s, key), "nonce")
+        forms.render(s, forms.token_for(s, key))
         raise TimeoutError
 
     monkeypatch.setattr(s.reviews, "message", interrupt)

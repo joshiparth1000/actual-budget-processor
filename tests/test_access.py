@@ -273,3 +273,50 @@ def test_foreign_post_and_prefetch(review):
     assert c.get("/access", headers={"Sec-Purpose": "prefetch"}).status_code == 403
     assert c.get("/access").headers["referrer-policy"] == "strict-origin"
     assert s.store.pending(1)
+
+
+@pytest.mark.parametrize(
+    ("direction", "expected"), [("income", 1234), ("expense", -1234)]
+)
+def test_mobile_edit(review, direction, expected):
+    s, c = review
+    token = link(s)
+    landing = c.get("/access")
+    assert "Continue securely" not in landing.text
+    assert "history.replaceState" in landing.text
+    page = c.post("/access", data={"token": token})
+    assert s.store.pending(1)
+    assert "Original transaction" in page.text and 'inputmode="decimal"' in page.text
+    assert 'value="expense" checked' in page.text and 'value="25.99"' in page.text
+    session = re.search('name="session" value="([^"]+)"', page.text)[1]
+    fields = dict(
+        session=session, merchant="Store", date=TX["date"], direction=direction
+    )
+    invalid = c.post("/access/submit", data=dict(fields, amount="-12.34"))
+    assert invalid.status_code == 422 and s.store.pending(1)
+    success = c.post("/access/submit", data=dict(fields, amount="12.34"))
+    assert success.status_code == 200
+    assert (
+        json.loads(s.store.run("select payload from item")[0]["payload"])[
+            "amount_cents"
+        ]
+        == expected
+    )
+    expired = c.post("/access", data={"token": token})
+    assert expired.status_code == 410
+    for response in [
+        landing,
+        page,
+        invalid,
+        success,
+        expired,
+        c.get("/upload"),
+        c.get("/webhook/activebudget-review-confirm"),
+    ]:
+        assert '<meta name="viewport"' in response.text and "<header>" in response.text
+        assert "#006e60" in response.text and token not in response.text
+        nonce = re.search('<style nonce="([^"]+)"', response.text)[1]
+        assert (
+            f"style-src 'nonce-{nonce}'" in response.headers["Content-Security-Policy"]
+        )
+        assert response.headers["Cache-Control"] == "no-store"

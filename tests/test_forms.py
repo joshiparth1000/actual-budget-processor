@@ -25,7 +25,7 @@ def setup_form(tmp_path, kinds):
         headers={"Origin": s.api.env["PUBLIC_URL"]},
     )
     token = {"token": link(s)}
-    assert "form.submit()" in c.get("/access").text
+    assert "history.replaceState" in c.get("/access").text
     page = c.post("/access", data=token)
     assert page.status_code == 200 and "&lt;item 0&gt;" in page.text
     assert c.post("/access", data=token).status_code == 410
