@@ -6,6 +6,7 @@ import time
 from contextlib import closing
 from datetime import datetime
 
+from . import validation as evidence_log
 from .config import Limits
 from .learning import field_scores
 from .log import identity, log, ref
@@ -48,6 +49,9 @@ CREATE TABLE IF NOT EXISTS settlement_change(mid TEXT PRIMARY KEY,fields TEXT,st
 CREATE TABLE IF NOT EXISTS validation_retry(mid TEXT PRIMARY KEY,attempts INTEGER,next_check REAL);
 CREATE TABLE IF NOT EXISTS pattern(fingerprint TEXT PRIMARY KEY,bank TEXT,kind TEXT,rule TEXT,status TEXT,first_seen REAL,last_seen REAL,observations INTEGER,verified INTEGER,failures INTEGER);
 CREATE TABLE IF NOT EXISTS observation(mid TEXT PRIMARY KEY REFERENCES mail(mid),fingerprint TEXT REFERENCES pattern(fingerprint),binding TEXT,policy TEXT,method TEXT,differences TEXT,external TEXT,created REAL,checked REAL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS validation_event(id INTEGER PRIMARY KEY,mid TEXT,stamp REAL,stage TEXT,parser INTEGER,policy INTEGER,differences TEXT,external TEXT,posting_dates TEXT);
+CREATE INDEX IF NOT EXISTS validation_history ON validation_event(mid,id);
+CREATE TABLE IF NOT EXISTS ledger_change(mid TEXT,kind TEXT,stamp REAL,PRIMARY KEY(mid,kind));
 CREATE INDEX IF NOT EXISTS observation_pattern ON observation(fingerprint);
 CREATE INDEX IF NOT EXISTS observation_binding ON observation(binding);
 
@@ -131,11 +135,18 @@ class Store:
             "select 1 from pragma_table_info('review_form') where name='message_id'"
         ).fetchone():
             db.execute("alter table review_form add column message_id text")
-        for name in ("raw_differences", "posting_dates"):
+        for name, definition in {
+            "parser_version": "integer not null default 1",
+            "validation_version": "integer not null default 1",
+            "replay_after": "real not null default 0",
+            "ledger_baseline": "text",
+            "raw_differences": "text",
+            "posting_dates": "text",
+        }.items():
             if not db.execute(
                 "select 1 from pragma_table_info('observation') where name=?", (name,)
             ).fetchone():
-                db.execute(f"alter table observation add column {name} text")
+                db.execute(f"alter table observation add column {name} {definition}")
         if not db.execute(
             "select 1 from pragma_table_info('receipt_session') where name='attempts'"
         ).fetchone():
@@ -400,11 +411,12 @@ class Store:
             (now - 30 * 86400, now),
         )
 
-    def verify_pattern(self, mid, diff, adjustments=()):
+    def verify_pattern(self, mid, diff, adjustments=(), observed=()):
         with closing(self.connect()) as db, db:
             db.execute("begin immediate")
             old = db.execute(
-                "select external,fingerprint from observation where mid=?", (mid,)
+                "select external,fingerprint,ledger_baseline,posting_dates from observation where mid=?",
+                (mid,),
             ).fetchone()
             if not old:
                 return
@@ -419,27 +431,35 @@ class Store:
                 "insert or replace into validation_retry values(?,0,unixepoch()+86400)",
                 (mid,),
             )
-            # A later amount adjustment is not evidence that extraction was wrong.
-            if (
-                old["external"] == "[]"
-                and diff
-                and all(x.endswith(".amount_cents") for x in diff)
-            ):
-                db.execute(
-                    "insert or replace into settlement_change values(?,?,unixepoch())",
-                    (mid, json.dumps(diff)),
+            baseline = json.loads(old["ledger_baseline"] or "{}")
+            if old["external"] == "[]":
+                changes = (
+                    evidence_log.adjustments_for(baseline, observed, diff)
+                    if baseline
+                    else []
                 )
+                if (
+                    not baseline
+                    and diff
+                    and all(x.endswith(".amount_cents") for x in diff)
+                ):
+                    changes = ["amount"]
+                if changes:
+                    evidence_log.record_change(db, mid, changes)
+                    if diff:
+                        return
+            if not diff and observed and not baseline:
                 db.execute(
-                    "delete from exemption where scope in (select json_extract(payload,'$.scope') from item where mid=?)",
-                    (mid,),
+                    "update observation set ledger_baseline=? where mid=?",
+                    (json.dumps(evidence_log.ledger_snapshot(observed)), mid),
                 )
+            dates = json.dumps(adjustments) if adjustments else None
+            if old["external"] == json.dumps(diff) and old["posting_dates"] == dates:
                 return
+            evidence_log.snapshot(db, mid, "before_check")
             db.execute(
-                "update observation set posting_dates=? where mid=?",
-                (json.dumps(adjustments) if adjustments else None, mid),
+                "update observation set posting_dates=? where mid=?", (dates, mid)
             )
-            if old["external"] == json.dumps(diff):
-                return
             if diff:
                 db.execute(
                     "delete from exemption where scope in (select json_extract(payload,'$.scope') from item where mid=?)",
@@ -449,6 +469,7 @@ class Store:
                 "update observation set external=?,checked=? where mid=? returning fingerprint",
                 (json.dumps(diff), time.time(), mid),
             ).fetchone()
+            evidence_log.snapshot(db, mid, "checked")
             validation = self.refresh_pattern(db, row[0])
         # TraceHandler writes through a separate SQLite connection.
         log("pattern_writer_comparison", pattern=row[0], differences=diff)
@@ -550,6 +571,15 @@ class Store:
                         observation.raw,
                     ),
                 )
+                db.execute(
+                    "update observation set parser_version=?,validation_version=? where mid=?",
+                    (
+                        evidence_log.version(observation.bank, observation.kind),
+                        evidence_log.POLICY,
+                        mid,
+                    ),
+                )
+                evidence_log.snapshot(db, mid, "initial")
                 validation = self.refresh_pattern(db, key)
         if observation:
             log("pattern_validation", **validation)

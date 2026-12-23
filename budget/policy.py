@@ -17,8 +17,8 @@ RISK = re.compile(
 )
 
 
-def summary_agrees(parsed, rows, diff):
-    """Wells withdrawal descriptions may contain an ACH date and trace identifier."""
+def summary_dates(parsed, rows, diff):
+    """Return verified dates only if every descriptor and identity agrees."""
     if (
         parsed.kind != "summary"
         or parsed.bank != "wells"
@@ -29,40 +29,80 @@ def summary_agrees(parsed, rows, diff):
             for field in diff
         )
     ):
-        return False
-    for source, t in zip(parsed.rows, rows, strict=True):
-        description = norm(source["merchant"])
-        merchant = norm(t["merchant"])
-        reference = norm(t.get("bank_reference"))
+        return
+    dates = []
+    for idx, (source, t) in enumerate(zip(parsed.rows, rows, strict=True), 1):
         if (
-            not merchant
-            or not (description + " ").startswith(merchant + " ")
+            not norm(t["merchant"])
             or t["amount_cents"] != source["amount_cents"]
-            or t.get("imported_id") != f"gmail:{parsed.mail['id']}:txn:{t['index']}"
+            or t["index"] != idx
             or t.get("review_classification") != "none"
             or t["state"] != "ready"
         ):
-            return False
-        if description == merchant and not reference and t["date"] == source["date"]:
-            continue
-        # An ACH descriptor must start immediately after the complete merchant.
-        detail = re.fullmatch(
-            r"(MONEYLINE|PAYMENT) (\d{6}) ([A-Z0-9]+)(?: .*)?",
-            description[len(merchant) + 1 :],
+            return
+        day = descriptor_date(source, t, parsed.mail["id"])
+        if not day:
+            return
+        dates.append(day)
+    return dates
+
+
+def descriptor_date(source, t, mid):
+    description = norm(source["merchant"])
+    merchant = norm(t["merchant"])
+    reference = norm(t.get("bank_reference"))
+    gmail = t["imported_id"] == f"gmail:{mid}:txn:{t['index']}"
+    if description.startswith("PURCHASE AUTHORIZED ON "):
+        match = re.fullmatch(
+            r"PURCHASE AUTHORIZED ON (\d{2}) (\d{2}) (.+) ([A-Z]\d{15}) CARD \d{4}",
+            description,
         )
-        if not detail or not reference or len(reference) < 8:
-            return False
-        kind, stamp, trace = detail.groups()
-        # PAYMENT can append a five-letter name code to a nine-digit trace.
-        if trace != reference and not (
-            kind == "PAYMENT"
-            and re.fullmatch(r"\d{9}", reference)
-            and re.fullmatch(reference + r"[A-Z]{5}", trace)
+        if (
+            not match
+            or not re.search(r" \d{3,6}$", merchant)
+            or not (match[3] + " ").startswith(merchant + " ")
+            or match[4] != reference
         ):
-            return False
-        if not valid_summary_date(t, source, stamp):
-            return False
-    return True
+            return
+        if (
+            not gmail
+            and t["imported_id"]
+            != f"bank:{t['account']}:{t['date']}:{t['amount_cents']}:{reference}"
+        ):
+            return
+        if valid_summary_date(t, source, match[1] + match[2]):
+            return t["date"]
+        return
+    if not gmail:
+        return
+    if not reference and t["date"] == source["date"]:
+        if description == merchant:
+            return t["date"]
+        if (
+            merchant == "CHASE CREDIT CARD AUTOPAY"
+            and source["amount_cents"] < 0
+            and re.fullmatch(
+                r"CHASE CREDIT CRD AUTOPAY \d{6} \d{15}(?: [A-Z]+)*", description
+            )
+        ):
+            return t["date"]
+    if not description.startswith(merchant + " "):
+        return
+    detail = re.fullmatch(
+        r"(MONEYLINE|PAYMENT) (\d{6}) ([A-Z0-9]+)(?: .*)?",
+        description[len(merchant) + 1 :],
+    )
+    if not detail or len(reference) < 8:
+        return
+    kind, stamp, trace = detail.groups()
+    if trace != reference and not (
+        kind == "PAYMENT"
+        and re.fullmatch(r"\d{9}", reference)
+        and re.fullmatch(reference + r"[A-Z]{5}", trace)
+    ):
+        return
+    if valid_summary_date(t, source, stamp):
+        return source["date"]
 
 
 def valid_summary_date(t, source, stamp):
@@ -74,8 +114,18 @@ def valid_summary_date(t, source, stamp):
     return (
         source["amount_cents"] < 0
         and 0 <= (posted - embedded).days <= 3
-        and any(embedded.strftime(fmt) == stamp for fmt in ("%y%m%d", "%m%d%y"))
+        and any(embedded.strftime(fmt) == stamp for fmt in ("%y%m%d", "%m%d%y", "%m%d"))
     )
+
+
+PARSER_REVIEW = "Bank parser and model disagree. Verify the financial fields."
+
+
+def confirmed_dates(store, parsed, rows, diff, binding):
+    if diff and binding and parsed.kind == "summary":
+        dates = summary_dates(parsed, rows, diff)
+        if dates and store.bindings(binding) == {t["account"] for t in rows}:
+            return dates
 
 
 def enrich(store, parsed, observation, rows, refs):
@@ -96,13 +146,8 @@ def enrich(store, parsed, observation, rows, refs):
         )
         for x in diff
     )
-    aligned = (
-        financial
-        and summary_agrees(parsed, rows, diff)
-        and observation.binding
-        and store.bindings(observation.binding) == {t["account"] for t in rows}
-    )
-    if aligned:
+    dates = confirmed_dates(store, parsed, rows, diff, observation.binding)
+    if dates:
         observation = observation._replace(
             raw=observation.differences, differences="[]"
         )
@@ -110,13 +155,13 @@ def enrich(store, parsed, observation, rows, refs):
     for i, t in enumerate(rows):
         if t["state"] == "skipped":
             continue
-        if aligned:
-            t["date"] = parsed.rows[i]["date"]
+        if dates:
+            t["date"] = dates[i]
         elif financial:
             t.update(
                 state="pending",
                 requires_review=True,
-                review_reason="Bank parser and model disagree. Verify the financial fields.",
+                review_reason=PARSER_REVIEW,
             )
         risk = RISK.search(
             parsed.body + " " + t["merchant"] + " " + str(t.get("review_reason"))

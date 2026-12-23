@@ -30,6 +30,9 @@ def compare(path, baseline, *, start=None, end=None):
     final = Counter()
     decisions = Counter()
     evidence = Counter()
+    validation = Counter()
+    changes = Counter()
+    versions = Counter()
     expected = defaultdict(list)
     for row in baseline:
         if window:
@@ -75,6 +78,39 @@ def compare(path, baseline, *, start=None, end=None):
                 decision=decision,
                 error=error,
             )
+        if db.execute(
+            "select 1 from sqlite_master where name='validation_event'"
+        ).fetchone():
+            for row in db.execute(
+                """select o.parser_version,o.validation_version,o.differences,o.external,
+                (select differences from validation_event v where v.mid=o.mid order by id limit 1),
+                (select external from validation_event v where v.mid=o.mid and v.external is not null order by id limit 1)
+                from observation o join mail m using(mid) where 1"""
+                + where,
+                bounds,
+            ):
+                parser, policy, diff, external, first, prior = row
+                versions[f"parser_{parser}_policy_{policy}"] += 1
+                for stage, fields, ledger in [
+                    ("original", first, prior),
+                    ("current", diff, external),
+                ]:
+                    state = (
+                        "unknown"
+                        if fields is None or ledger is None
+                        else "aligned"
+                        if fields == ledger == "[]"
+                        else "different"
+                    )
+                    validation[stage + "_" + state] += 1
+            changes.update(
+                r[0]
+                for r in db.execute(
+                    "select kind from ledger_change join mail m using(mid) where 1"
+                    + where,
+                    bounds,
+                )
+            )
         queued = db.execute(
             "select count(*) from mail m where state='queued'" + where, bounds
         ).fetchone()[0]
@@ -99,6 +135,9 @@ def compare(path, baseline, *, start=None, end=None):
             mismatches.update(fields)
     return {
         "outcomes": dict(counts),
+        "message_validation": dict(validation),
+        "validation_versions": dict(versions),
+        "ledger_changes": dict(changes),
         "decisions": dict(decisions),
         "message_evidence_by_item": dict(evidence),
         "edited_items": edited,

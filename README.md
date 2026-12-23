@@ -159,3 +159,13 @@ Identical receipt baskets for different transactions require distinct receipt nu
 ## License
 
 This project is licensed under the [MIT License](LICENSE).
+
+### Versioned template checks
+
+The existing reconciliation worker checks for parser and validation version changes on startup and after polling. It handles up to 50 older messages per pass. Update the bank and format entry in `budget/validation.py` when changing a parser, or increment POLICY for a shared scoring change. The worker uses saved observations, retrieving the original message through read-only Gmail access for affected model extractions when needed. A missing source or changed layout defers the check for a day. Replay makes no model calls, sends no messages and creates no import jobs.
+
+The validation history records old and new results separately from predictions and reviewer decisions. Legacy records have only the available evidence, which can include earlier successful validation traces. Without evidence of a previous match, an amount discrepancy remains unresolved. A verified transaction that changes later is tracked separately by amount, split, category, payee or merchant. Ledger IDs, payees and categories in the comparison baseline are hashed. A changed amount alone does not identify who changed it. Source identity conflicts still require investigation.
+
+Wells Fargo summaries require a known account binding and agreement on every row. Recognized card authorizations retain their embedded purchase date. Recognized MONEYLINE and PAYMENT entries use the posting date after reference and date checks. A known Chase autopay abbreviation can be normalized. Distinct import IDs still count as external conflicts.
+
+The dashboard table lists confirmation counts and the leading discrepancy or adjustment for up to 64 local template slots. Overall counts include all templates. Summary activation also requires 25 transaction rows. Agreement measures fully aligned model observations with external evidence. It is not a migration readiness score. The offline comparison report includes original and current message validation totals, versions and ledger changes in the selected window.

@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1] / "monitoring"
 
 
 def generate():
+    volume_usage = '100*(1-kubelet_volume_stats_available_bytes{persistentvolumeclaim="actual-budget-processor"}/kubelet_volume_stats_capacity_bytes{persistentvolumeclaim="actual-budget-processor"})'
     panels = []
     for i, (title, query) in enumerate(
         [
@@ -37,7 +38,7 @@ def generate():
             ("Expired schedule offers", "expired_schedules"),
             (
                 "PVC usage (%)",
-                '100*(1-kubelet_volume_stats_available_bytes{persistentvolumeclaim="actual-budget-processor"}/kubelet_volume_stats_capacity_bytes{persistentvolumeclaim="actual-budget-processor"})',
+                volume_usage,
             ),
             (
                 "Processor logs",
@@ -62,6 +63,102 @@ def generate():
                 targets=[dict(refId="A", expr=expr)],
             )
         )
+    for title, expr, description in [
+        (
+            "Learning templates",
+            "budget_processor_patterns_learning",
+            "Templates still accumulating confirmations.",
+        ),
+        (
+            "Templates awaiting evidence",
+            "budget_processor_templates_awaiting",
+            "At least one message lacks independent ledger evidence.",
+        ),
+        (
+            "Extraction agreement (%)",
+            "100 * budget_processor_aligned_samples / (budget_processor_verified_samples > 0)",
+            "Share of model observations with external evidence and no unresolved differences. Includes merchant differences. No value until evidence exists.",
+        ),
+        (
+            "AI extractions avoided",
+            "budget_processor_direct_extractions",
+            "Messages extracted directly since database creation. Excludes other model calls.",
+        ),
+        (
+            "Messages with later ledger changes",
+            "budget_processor_ledger_changes",
+            "Distinct previously verified messages with later changes.",
+        ),
+        (
+            "Historical checks deferred",
+            "budget_processor_replay_deferred",
+            "Re-evaluation will retry when original evidence is available.",
+        ),
+    ]:
+        i = len(panels) + 1
+        panels.append(
+            dict(
+                id=i,
+                title=title,
+                description=description,
+                type="stat",
+                datasource=dict(type="prometheus", uid="${metrics}"),
+                gridPos=dict(
+                    x=((i - 28) % 3) * 8, y=112 + ((i - 28) // 3) * 4, w=8, h=4
+                ),
+                targets=[dict(refId="A", expr=expr, instant=True, range=False)],
+            )
+        )
+    panels.append(
+        dict(
+            id=len(panels) + 1,
+            title="Template validation progress",
+            type="table",
+            description="Confirmed messages since the last critical discrepancy. Summaries also require 25 transaction rows. First 64 local template slots. Reason shows the leading discrepancy or a resolved adjustment.",
+            datasource=dict(type="prometheus", uid="${metrics}"),
+            gridPos=dict(x=0, y=120, w=24, h=10),
+            targets=[
+                dict(
+                    refId="A",
+                    expr="max by (slot,bank,kind,status,reason,required) (budget_processor_template_confirmations)",
+                    instant=True,
+                    range=False,
+                    format="table",
+                )
+            ],
+            transformations=[
+                dict(
+                    id="organize",
+                    options=dict(
+                        excludeByName={"Time": True},
+                        indexByName={
+                            name: i
+                            for i, name in enumerate(
+                                [
+                                    "slot",
+                                    "bank",
+                                    "kind",
+                                    "status",
+                                    "Value",
+                                    "required",
+                                    "reason",
+                                ]
+                            )
+                        },
+                        renameByName={
+                            "Value": "Confirmed",
+                            "required": "Required",
+                            "slot": "Template",
+                            "bank": "Bank",
+                            "kind": "Type",
+                            "status": "Status",
+                            "reason": "Reason",
+                        },
+                    ),
+                )
+            ],
+        )
+    )
     dashboard = dict(
         uid="actual-budget-processor",
         title="Actual Budget processor",
@@ -101,7 +198,7 @@ def generate():
             "1m",
         ),
         ("RepeatedRetries", "budget_processor_retrying>0", "5m"),
-        ("VolumeFull", panels[-2]["targets"][0]["expr"] + ">80", "10m"),
+        ("VolumeFull", volume_usage + ">80", "10m"),
         (
             "SlowModel",
             'increase(budget_processor_model_seconds_total[30m])/increase(budget_processor_events_total{event="model_validated"}[30m])>60',

@@ -318,6 +318,9 @@ class Learner:
         )
 
     def reconcile(self):
+        from .validation import replay
+
+        replay(self)
         pending = self.store.unverified(time.time())
         if not pending:
             return
@@ -354,6 +357,18 @@ class Learner:
         for mid, items in groups.items():
             with context(mail_ref=ref(mid)):
                 observed = receipts[mid]
+                # Children can inherit the parent notes. Count only a linked parent
+                # with its own complete source identity, never arbitrary equal amounts.
+                parents = {
+                    (i, x["id"])
+                    for i, x in observed
+                    if x.get("id") and x.get("is_parent")
+                }
+                observed = [
+                    (i, x)
+                    for i, x in observed
+                    if (i, x.get("parent_id")) not in parents
+                ]
                 diff = evidence(items, observed)
                 adjustments = []
                 if diff and all(x.endswith(".date") for x in diff):
@@ -371,7 +386,7 @@ class Learner:
                         diff = []
                     else:
                         adjustments = []
-                self.store.verify_pattern(mid, diff, adjustments)
+                self.store.verify_pattern(mid, diff, adjustments, observed)
 
     def scout(self):
         """Inventory missed templates only. No enqueue, AI extraction or notifications."""

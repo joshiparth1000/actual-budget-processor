@@ -570,6 +570,203 @@
           "expr": "{namespace=\"automation\",pod=~\"actual-budget-processor-.+\"} | json"
         }
       ]
+    },
+    {
+      "id": 28,
+      "title": "Learning templates",
+      "description": "Templates still accumulating confirmations.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 112,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_patterns_learning",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 29,
+      "title": "Templates awaiting evidence",
+      "description": "At least one message lacks independent ledger evidence.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 112,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_templates_awaiting",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 30,
+      "title": "Extraction agreement (%)",
+      "description": "Share of model observations with external evidence and no unresolved differences. Includes merchant differences. No value until evidence exists.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 112,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "100 * budget_processor_aligned_samples / (budget_processor_verified_samples > 0)",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 31,
+      "title": "AI extractions avoided",
+      "description": "Messages extracted directly since database creation. Excludes other model calls.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 116,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_direct_extractions",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 32,
+      "title": "Messages with later ledger changes",
+      "description": "Distinct previously verified messages with later changes.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 116,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_ledger_changes",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 33,
+      "title": "Historical checks deferred",
+      "description": "Re-evaluation will retry when original evidence is available.",
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 116,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "budget_processor_replay_deferred",
+          "instant": true,
+          "range": false
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "title": "Template validation progress",
+      "type": "table",
+      "description": "Confirmed messages since the last critical discrepancy. Summaries also require 25 transaction rows. First 64 local template slots. Reason shows the leading discrepancy or a resolved adjustment.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${metrics}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 120,
+        "w": 24,
+        "h": 10
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (slot,bank,kind,status,reason,required) (budget_processor_template_confirmations)",
+          "instant": true,
+          "range": false,
+          "format": "table"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "Time": true
+            },
+            "indexByName": {
+              "slot": 0,
+              "bank": 1,
+              "kind": 2,
+              "status": 3,
+              "Value": 4,
+              "required": 5,
+              "reason": 6
+            },
+            "renameByName": {
+              "Value": "Confirmed",
+              "required": "Required",
+              "slot": "Template",
+              "bank": "Bank",
+              "kind": "Type",
+              "status": "Status",
+              "reason": "Reason"
+            }
+          }
+        }
+      ]
     }
   ],
   "templating": {

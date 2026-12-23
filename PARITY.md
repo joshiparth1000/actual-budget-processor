@@ -130,3 +130,5 @@ Numbers are zero-based export positions. Branches are in output order, with true
 ## Processor safeguards to account for during comparison
 
 Python rebuilds identifiers, rejects zero amounts and closed or off-budget accounts, and checks a three-day margin around import dates for conflicts. Automatic clearing requires a tracked deposit. A verified posting from the same Gmail source can resolve a pending review as a duplicate without recording approval. Compare original predictions separately from subsequent decisions and outcomes. Use the same observation window for both systems. A missing external observation provides no evidence of agreement.
+
+Versioned re-evaluation changes template scores only. Compare the original predictions with n8n separately from the latest parser agreement. An earlier match followed by a ledger adjustment preserves the earlier extraction score. When older evidence is unavailable the report uses the earliest retained validation. A normalized description does not resolve a conflicting import ID.
