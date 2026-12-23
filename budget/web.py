@@ -1,10 +1,12 @@
+import hmac
 import html
 import re
 import secrets
+import time
 from urllib.parse import parse_qs
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, PlainTextResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import actions, receipt_web
@@ -88,6 +90,53 @@ def create(service, lifespan=None, wake=None):
             response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
+    decision_path = "/webhook/activebudget-review-decision"
+
+    def signature(value):
+        return hmac.digest(
+            service.key, f"result/{service.store.mode}/{value}".encode(), "sha256"
+        ).hex()
+
+    def redirect_result(result):
+        # This receipt only authenticates display text. It cannot authorize a decision.
+        value = f"{result}.{int(time.time())}"
+        return RedirectResponse(
+            f"{decision_path}?result={value}.{signature(value)}", status_code=303
+        )
+
+    @app.get(decision_path, response_class=HTMLResponse)
+    def result_page(result: str = ""):
+        value, _, proof = result.rpartition(".")
+        status, _, stamp = value.partition(".")
+        if not (
+            re.fullmatch(r"[0-9]{1,11}", stamp)
+            and 0 <= time.time() - int(stamp) < 86400
+            and proof.isascii()
+            and hmac.compare_digest(proof, signature(value))
+        ):
+            return HTMLResponse(
+                "This page cannot confirm a decision. Return to the review email if you still need to act.",
+                410,
+            )
+        if status == "used":
+            return HTMLResponse("Invalid, expired or already recorded decision", 409)
+        if status == "invalid":
+            return HTMLResponse("Invalid review link", 400)
+        if status == "proposal":
+            return "<h2>Decision recorded</h2>" + (
+                "" if service.live else "<p>Dry run. Actual remains unchanged.</p>"
+            )
+        if status == "deferred":
+            return "<h2>Review deferred</h2>"
+        if status not in ("approved", "denied"):
+            return HTMLResponse("Invalid result", 400)
+        message = (
+            "Your decision is queued for processing. The bank alert stays until all decisions are complete."
+            if service.live
+            else "Dry run only. Review emails will move to Trash. Your bank alert and budget stay unchanged."
+        )
+        return f"<h2>Review decision recorded</h2><p>Decision: {status}</p><p>{message}</p>"
+
     @app.get("/webhook/activebudget-review-confirm", response_class=HTMLResponse)
     def confirm(request: Request, token: str = "", decision: str = ""):
         action = normalize(decision)
@@ -102,16 +151,17 @@ def create(service, lifespan=None, wake=None):
   <input type="hidden" name="token" value="{html.escape(token)}">
   <input type="hidden" name="decision" value="{action}">
   <button type="submit">{label} this transaction</button></form>
-  <script nonce="{request.state.nonce}">document.forms[0].submit()</script>
+  <script nonce="{request.state.nonce}">history.replaceState(null, '', '{decision_path}');
+  document.forms[0].submit()</script>
   <noscript>Press the button above to finish.</noscript>"""
 
-    @app.post("/webhook/activebudget-review-decision", response_class=HTMLResponse)
+    @app.post(decision_path, response_class=HTMLResponse)
     async def review(request: Request):
         raw = bytearray()
         async for block in request.stream():
             raw.extend(block)
             if len(raw) > 2048:
-                return HTMLResponse("Invalid review link", 400)
+                return redirect_result("invalid")
         try:
             body = parse_qs(raw.decode(), max_num_fields=4)
             token = request.query_params.get("token", body.get("token", [""])[0])
@@ -119,15 +169,13 @@ def create(service, lifespan=None, wake=None):
                 request.query_params.get("decision", body.get("decision", [""])[0])
             )
         except ValueError:
-            return HTMLResponse("Invalid review link", 400)
+            return redirect_result("invalid")
         if action and any(action in choices for choices in actions.CHOICES.values()):
             if not await run_in_threadpool(actions.decide, service, token, action):
-                return HTMLResponse("Expired or previously used link", 409)
+                return redirect_result("used")
             if wake:
                 wake()
-            return "<h2>Decision recorded</h2>" + (
-                "" if service.live else "<p>Dry run. Actual remains unchanged.</p>"
-            )
+            return redirect_result("proposal")
         if (
             not action
             or len(token) > 256
@@ -139,19 +187,15 @@ def create(service, lifespan=None, wake=None):
                 service.api.env.get("REVIEW_TO"),
             )
         ):
-            return HTMLResponse("Invalid or already recorded decision", 409)
+            return redirect_result("used")
 
         if wake:
             wake()
         if action in DEFER:
-            return "<h2>Review deferred</h2>"
-        result = "approved" if action in ("approved", "remember") else "denied"
-        message = (
-            "Your decision is queued for processing. The bank alert stays until all decisions are complete."
-            if service.live
-            else "Dry run only. Review emails will move to Trash. Your bank alert and budget stay unchanged."
+            return redirect_result("deferred")
+        return redirect_result(
+            "approved" if action in ("approved", "remember") else "denied"
         )
-        return f"<h2>Review decision recorded</h2><p>Decision: {result}</p><p>{message}</p>"
 
     if service.api.env.get("SCHEDULER_ENABLED", "true") == "true":
         mount(app, service, wake)

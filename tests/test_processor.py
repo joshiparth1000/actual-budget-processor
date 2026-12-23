@@ -136,8 +136,17 @@ def decision(s, which=0):
     assert s.store.run("select state from item where idx=1")[0]["state"] == "pending"
     data = {k: v[0] for k, v in parse_qs(urlsplit(link).query).items()}
     path = "/webhook/activebudget-review-decision"
-    assert client.post(path, data=data).status_code == 200
-    assert client.post(path, data=data).status_code == 409
+    assert r.text.index("history.replaceState") < r.text.index("submit()")
+    for expected in (200, 409):
+        response = client.post(path, data=data, follow_redirects=False)
+        assert response.status_code == 303
+        location = response.headers["location"]
+        assert data["token"] not in location
+        for _ in range(2):
+            page = client.get(location)
+            assert page.status_code == expected and "<form" not in page.text
+        assert client.get(location + "x").status_code == 410
+    assert client.get(path).status_code == 410
 
 
 @pytest.mark.parametrize("live", [True, False])
