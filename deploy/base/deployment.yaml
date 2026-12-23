@@ -26,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: processor
-          image: ghcr.io/joshiparth1000/actual-budget-processor:sha-ee04256a6f8b3fb80f6ff206e45f548596b282d2@sha256:acc0b2b64b5da67004b99fa1b5e09b64b1ae61b2f7a30d84a3adb2f4e1857fa7
+          image: ghcr.io/joshiparth1000/actual-budget-processor:sha-d220703e6bdc5949ed90768ce1c96220664e0f61@sha256:ff879499bb0965d95f62e9843b70bcba574af14ff63dd4f54c3e15034d3e0649
           envFrom:
             - secretRef:
                 name: actual-budget-processor
