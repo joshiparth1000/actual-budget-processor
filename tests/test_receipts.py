@@ -148,11 +148,16 @@ def test_dry_run(service):
     assert "secretproduct" in str(r)
     assert c.post("/receipts/approve", json=dict(p, notes="minimal")).status_code == 409
     with ThreadPoolExecutor(2) as pool:
-        assert sorted(
+        codes = sorted(
             pool.map(
                 lambda _: c.post("/receipts/approve", json=p).status_code, range(2)
             )
-        ) == [200, 410]
+        )
+    # An in-flight request can observe the first commit at proof validation
+    # (409) or when consuming the session (410). Only one may commit.
+    assert codes in ([200, 409], [200, 410])
+    assert len(service.store.run("select id from receipt_audit")) == 1
+    assert c.post("/receipts/approve", json=p).status_code == 410
     assert not service.api.posts and not service.api.writes
     assert service.api.existing[0]["notes"] == "original"
     for table in (

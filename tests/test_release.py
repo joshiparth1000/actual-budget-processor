@@ -4,13 +4,15 @@ from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
-from test_access import link, redeem
+from test_access import legacy_statement, link, redeem
 from test_features import TODAY, ledger
 from test_processor import REFS, TX, build, decision
 
-from budget import actions, policy, recurring, statements
+from budget import actions, policy, recurring, rules, statements
 from budget.access import issue
 from budget.config import Limits
+from budget.learning import compare
+from budget.patterns import parse
 from budget.store import sign
 from budget.web import create
 
@@ -30,6 +32,7 @@ def test_conflict_reopens_review_and_invalidates_links(tmp_path, live):
     decision(s)
     assert s.store.pending(1) and len(s.api.sent) == 2
     assert not s.store.work(True) and not s.api.posts
+    assert [x for x in s.api.writes if isinstance(x, str)] == ["notice-1"]
     assert not s.store.run("select * from finance_retry")
     decision(s, 1)
     assert not s.store.pending(1)
@@ -106,7 +109,7 @@ def test_no_unrequested_schedule_repeat(tmp_path):
 
 def test_partial_upload_does_not_release_reviews(tmp_path):
     s = build(tmp_path, False, [dict(TX, requires_review=True)])
-    decision(s, 2)
+    legacy_statement(s)
     c = TestClient(create(s), headers={"origin": s.api.env["PUBLIC_URL"]})
     for full in (False, True):
         s.store.run("update access set created=created-61")
@@ -210,3 +213,96 @@ def test_unrecognized_format_with_temporary_hold():
         REFS,
     )[0]
     assert t["state"] == "pending"
+
+
+def test_summary_dates_and_embedded_references(tmp_path):
+    s = build(tmp_path)
+    source = parse(
+        "wells",
+        "summary",
+        "account ...1234 Withdrawals Shop A MONEYLINE 261222 123456789 $10.00 Shop B PAYMENT 122126 123456789ABCDE $20.00 As of 12/23/2026",
+        "2026-12-23",
+    )
+    parsed = SimpleNamespace(
+        bank="wells",
+        kind="summary",
+        rows=source,
+        mail={"id": "abc"},
+        body="",
+        key="summary",
+    )
+    s.store.bindings = Mock(return_value={"a"})
+
+    def run(change=None):
+        rows = [
+            dict(
+                TX,
+                index=i,
+                merchant=name,
+                date=day,
+                amount_cents=-1000 * i,
+                imported_id=f"gmail:abc:txn:{i}",
+                bank_reference="123456789",
+                state="ready",
+            )
+            for i, (name, day) in enumerate(
+                [("Shop A", "2026-12-22"), ("Shop B", "2026-12-21")], 1
+            )
+        ]
+        rows[1].update(change or {})
+        diff = compare(source, rows)
+        policy.enrich(
+            s.store,
+            parsed,
+            ("key", "wells", "summary", None, "binding", json.dumps(diff)),
+            rows,
+            REFS,
+        )
+        return rows
+
+    assert all(t["state"] == "ready" and t["date"] == "2026-12-23" for t in run())
+    for change in [
+        dict(amount_cents=-2100),
+        dict(merchant="Wrong"),
+        dict(date="2026-12-20"),
+        dict(bank_reference="999999999"),
+        dict(imported_id="gmail:abc:txn:3"),
+        dict(state="pending"),
+        dict(index=4),
+    ]:
+        assert all(t["state"] == "pending" for t in run(change))
+    s.store.bindings.return_value = set()
+    assert all(t["state"] == "pending" for t in run())
+
+
+def test_verified_later_posting_does_not_reopen(tmp_path):
+    s = build(tmp_path, False, [dict(TX, requires_review=True)])
+    x = dict(
+        id="posted",
+        account="a",
+        imported_id=TX["imported_id"],
+        date="2026-09-16",
+        imported_payee=TX["merchant"],
+        amount=TX["amount_cents"],
+        cleared=True,
+        notes="Gmail message ID: abc; transaction index: 1",
+    )
+    assert rules.import_conflict(TX, "abc", [x], False)
+    for change in [
+        dict(notes="Gmail message ID: abc; transaction index: 11"),
+        dict(cleared=False),
+        dict(imported_payee="Other"),
+        dict(account="other"),
+        dict(amount=-100),
+        dict(date="2026-09-18"),
+        dict(error=True),
+        dict(is_child=True),
+    ]:
+        assert rules.import_conflict(TX, "abc", [x | change], True)
+    assert rules.import_conflict(TX, "abc", [x, x], True)
+    s.api.existing = [x]
+    decision(s)
+    assert len(s.api.sent) == 1 and s.api.writes == ["notice-1"] and not s.api.posts
+    assert s.store.run("select state,decision,outcome from item") == [
+        dict(state="completed", decision="approved", outcome="duplicate")
+    ]

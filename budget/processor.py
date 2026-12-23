@@ -236,12 +236,7 @@ class Service:
                 until=rules.shift(t["date"], 3),
                 duration_ms=elapsed(start),
             )
-            if any(
-                x.get("imported_id") == t["imported_id"]
-                and not x.get("tombstone")
-                and (x.get("amount") != t["amount_cents"] or x.get("date") != t["date"])
-                for x in existing
-            ):
+            if rules.import_conflict(t, row["mid"], existing, approved):
                 verdict, detail = (
                     "review",
                     "Existing transaction has conflicting financial fields",

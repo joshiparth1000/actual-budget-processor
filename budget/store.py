@@ -292,7 +292,9 @@ class Store:
     def outstanding_notices(self):
         return self.run("""select i.id,i.mid,i.idx,n.id notice,n.mid message,n.nonce from notice n join item i on i.id=n.item
         where n.cleaned is null and n.mid is not null and n.sent is not null
-          and ((i.mode='live' and i.state in ('verified','completed')) or
+          and (exists(select 1 from pause p where p.item=i.id and p.until=0 and n.id<=p.through
+                      and exists(select 1 from notice newer where newer.item=i.id and newer.id>p.through and newer.sent is not null)) or
+               (i.mode='live' and i.state in ('verified','completed')) or
                (i.mode='dry-run' and i.state='completed' and i.decision in ('approved','ignored') and i.decided is not null))
           order by n.id""")
 

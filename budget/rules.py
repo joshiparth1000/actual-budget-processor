@@ -190,6 +190,50 @@ def similar(a, b, history=False):
     )
 
 
+def same_source(notes, mid, index):
+    return bool(
+        re.search(r"Gmail message ID: " + re.escape(mid) + r"\b", notes)
+        and re.search(
+            r"transaction index:\s*" + str(index) + r"\b", notes, re.IGNORECASE
+        )
+    )
+
+
+def import_conflict(t, mid, existing, approved):
+    """Allow a date discrepancy only for an approved, independently identified posting."""
+    rows = [
+        x
+        for x in existing
+        if x.get("imported_id") == t["imported_id"] and not x.get("tombstone")
+    ]
+    if not rows:
+        return False
+    if len(rows) != 1:
+        return True
+    x = rows[0]
+    if (
+        x.get("amount") != t["amount_cents"]
+        or x.get("error")
+        or x.get("account", t["account"]) != t["account"]
+    ):
+        return True
+    if x.get("date") == t["date"]:
+        return False
+    return not (
+        approved
+        and x.get("id")
+        and x.get("account") == t["account"]
+        and x.get("cleared") is True
+        and not x.get("is_parent")
+        and not x.get("is_child")
+        and t["imported_id"] == f"gmail:{mid}:txn:{t['index']}"
+        and same_source(x.get("notes") or "", mid, t["index"])
+        and norm(t["merchant"])
+        and norm(t["merchant"]) == norm(x.get("imported_payee"))
+        and x.get("date") in {shift(t["date"], n) for n in (1, 2, 3)}
+    )
+
+
 def match(t, mid, existing, refs, approved):
     names = {p["id"]: p["name"] for p in refs["payees"]}
     hits = []
@@ -216,11 +260,7 @@ def match(t, mid, existing, refs, approved):
             for s in (x.get("imported_payee"), names.get(x.get("payee")))
         )
         pair = {key.partition(":")[0], other.partition(":")[0]} == {"bank", "gmail"}
-        source = re.search(
-            r"Gmail message ID: " + re.escape(mid) + r"\b", notes
-        ) and re.search(
-            r"transaction index:\s*" + str(t["index"]) + r"\b", notes, re.IGNORECASE
-        )
+        source = same_source(notes, mid, t["index"])
         if (
             key == other
             or source

@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from datetime import date
 from statistics import median
 
 from .config import Limits
@@ -14,6 +15,59 @@ RISK = re.compile(
     r"\b(hold|temporary|estimated|adjustment|tip|fuel|gas|pump|hotel|rental|reversal|reversed|provisional|verification|refund|deposit|restaurant|may change|not final|preauth\w*)\b",
     re.I,
 )
+
+
+def summary_agrees(parsed, rows, diff):
+    """Wells withdrawal descriptions may contain an ACH date and trace identifier."""
+    if (
+        parsed.kind != "summary"
+        or parsed.bank != "wells"
+        or not parsed.rows
+        or len(parsed.rows) != len(rows)
+        or any(
+            not re.fullmatch(r"\d+\.(date|merchant|bank_reference)", field)
+            for field in diff
+        )
+    ):
+        return False
+    for source, t in zip(parsed.rows, rows, strict=True):
+        description = norm(source["merchant"])
+        merchant = norm(t["merchant"])
+        reference = norm(t.get("bank_reference"))
+        if (
+            not merchant
+            or not (description + " ").startswith(merchant + " ")
+            or t["amount_cents"] != source["amount_cents"]
+            or t.get("imported_id") != f"gmail:{parsed.mail['id']}:txn:{t['index']}"
+            or t.get("review_classification") != "none"
+            or t["state"] != "ready"
+        ):
+            return False
+        if reference and (
+            len(reference) < 8
+            or not any(word.startswith(reference) for word in description.split())
+        ):
+            return False
+        if t["date"] != source["date"]:
+            if not valid_summary_date(t, source, description):
+                return False
+    return True
+
+
+def valid_summary_date(t, source, description):
+    try:
+        embedded = date.fromisoformat(t["date"])
+        posted = date.fromisoformat(source["date"])
+    except (TypeError, ValueError):
+        return False
+    return (
+        source["amount_cents"] < 0
+        and 1 <= (posted - embedded).days <= 3
+        and any(
+            embedded.strftime(fmt) in description.split()
+            for fmt in ("%y%m%d", "%m%d%y")
+        )
+    )
 
 
 def enrich(store, parsed, observation, rows, refs):
@@ -34,10 +88,20 @@ def enrich(store, parsed, observation, rows, refs):
         )
         for x in diff
     )
+    aligned = (
+        financial
+        and summary_agrees(parsed, rows, diff)
+        and observation[4]
+        and store.bindings(observation[4]) == {t["account"] for t in rows}
+    )
+    if aligned:
+        log("summary_fields_verified", transactions=len(rows))
     for i, t in enumerate(rows):
         if t["state"] == "skipped":
             continue
-        if financial:
+        if aligned:
+            t["date"] = parsed.rows[i]["date"]
+        elif financial:
             t.update(
                 state="pending",
                 requires_review=True,

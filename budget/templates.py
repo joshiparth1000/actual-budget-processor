@@ -44,8 +44,6 @@ def render_review(row, t, reason, evidence, nonce, key, origin, live):
         actions.append(("remember", "Approve &amp; Remember", "#166534"))
     if "duplicate" in str(reason).lower():
         actions.append(("duplicate", "Mark duplicate", "#991b1b"))
-    if t.get("statement_enabled"):
-        actions.append(("statement", "Wait for Statement", "#334155"))
     for action, label, color in actions:
         token = sign(key, nonce, action)
         url = (

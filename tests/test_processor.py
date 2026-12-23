@@ -1037,8 +1037,11 @@ def test_reminder_intervals_and_buttons(tmp_path, monkeypatch):
         assert len(s.api.sent) == total
     for msg in s.api.sent:
         body = msg.get_content()
-        assert "Wait for Statement" in body and "Edit &amp; Approve" in body
-        assert all("decision=" + k not in body for k in ("day", "two_days", "week"))
+        assert "Wait for Statement" not in body and "Edit &amp; Approve" in body
+        assert all(
+            "decision=" + k not in body
+            for k in ("day", "two_days", "week", "statement")
+        )
 
 
 def test_reminder_quiet_hours(tmp_path, monkeypatch):

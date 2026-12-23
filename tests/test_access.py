@@ -8,6 +8,7 @@ from test_processor import TX, build, decision
 
 from budget import statements
 from budget.access import issue
+from budget.store import sign
 from budget.web import create
 from budget.work import Queue
 
@@ -185,10 +186,18 @@ def test_block_duplicate_edit(review):
     assert s.store.pending(1) and not s.api.writes
 
 
+def legacy_statement(s):
+    nonce = s.store.run("select nonce from notice")[0]["nonce"]
+    data = dict(token=sign(s.key, nonce, "statement"), decision="statement")
+    c = TestClient(create(s, wake=s.process))
+    assert c.post("/webhook/activebudget-review-decision", data=data).status_code == 200
+    assert c.post("/webhook/activebudget-review-decision", data=data).status_code == 409
+
+
 def test_pause_invalidates_all_links(review):
     s, c = review
     token = link(s)
-    decision(s, 2)
+    legacy_statement(s)
     assert c.post("/access", data={"token": token}).status_code == 410
     assert s.store.pending(1)
     assert not s.api.writes
