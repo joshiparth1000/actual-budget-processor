@@ -56,11 +56,13 @@ At 08:15 Phoenix time the service checks Actual schedules for missed observation
 
 ## Receipt splits
 
-Open `/receipts` on the review host to request a single-use link at the configured review mailbox. Open it within 15 minutes. Sessions expire after 15 minutes of inactivity or one hour in total. Approval and cancellation end the session.
+Open `/receipts` on the review host to request a single-use link at the configured review mailbox. Open it within 15 minutes. Sessions expire after 15 minutes of inactivity or one hour in total. Approval and cancellation end the session. A session permits five model requests including retries. Manual entry remains available after the limit.
 
 Select an existing cleared USD purchase or start with a receipt. Use the camera, choose up to five pages of JPEG, PNG, HEIC or PDF for one receipt, or enter items manually. Crop, mask and review each page locally. Extraction sends prepared images and visible category names through the configured proxy to OpenAI. Manual entry skips the model. Check the match, item categories, adjustments and final totals before approval. The processor rechecks the transaction and visible categories before saving.
 
-Receipt approval only simulates the split. It never creates a transaction or writes to Actual. SQLite retains approval totals, transaction references, keyed fingerprints and category learning, without receipt files or item descriptions. Learning is merchant-specific unless you explicitly enable it across merchants.
+Receipt approval only simulates the split. It never creates a transaction or writes to Actual. SQLite retains approval totals, transaction references, keyed fingerprints and category learning, without receipt files or item descriptions. Learning is merchant-specific unless you explicitly enable it across merchants. Revising replaces the active receipt fingerprints and category votes for the purchase while keeping the audit history. The processor stores keyed product hashes for these votes.
+
+Page changes discard the current draft. Finish all masks and crops before sending. Check repeated items across pages before approval. The processor applies item discounts before basket discounts, then tax, fees, membership, tips, other adjustments and other payments. Proportional allocations use the running item balances and distribute rounding cents in a consistent order.
 
 Set `RECEIPT_MODE=dry-run` with the scheduler enabled to serve the page. The default is disabled. Configure `RECEIPT_LITELLM_KEY` from a separate Kubernetes Secret restricted to the `receipt-vision` alias (GPT-5.4 Mini). The proxy enforces the spending limit externally. Extraction can incur costs even in dry run. The processor only posts to `/chat/completions` under `LITELLM_URL`. It handles structured budget or quota errors and HTTP 429 without automatic retries. A 502, 503 or 504 gets one retry. Monthly call and estimated cost metrics are for monitoring only.
 

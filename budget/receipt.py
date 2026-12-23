@@ -72,6 +72,7 @@ class Proposal(Record):
     draft: Draft
     notes: Literal["minimal", "summary", "detailed"] = "minimal"
     confirmed: bool = False
+    overlap_checked: bool = False
     revision: bool = False
     fingerprint: Text = ""
     proof: Text = ""
@@ -96,12 +97,16 @@ def require(test, message, status=422):
         raise HTTPException(status, message)
 
 
-def references(s):
-    refs = s.api.references()
+def references(s, op):
+    keys = ["categories"]
+    if op in ("search", "preview", "approve"):
+        keys.append("accounts")
+    if op == "search":
+        keys.append("payees")
     return {
         k: {
             a["id"]: a.get("name") or a["id"]
-            for a in refs[k]
+            for a in s.api.actual("/" + k)
             if not (
                 a.get("hidden")
                 or a.get("closed")
@@ -110,7 +115,7 @@ def references(s):
                 or a.get("transfer_acct")
             )
         }
-        for k in ("accounts", "categories", "payees")
+        for k in keys
     }
 
 
@@ -147,7 +152,7 @@ def search(s, q, refs):
         {
             x["account"]
             for x in s.store.run(
-                "select distinct account from receipt_audit where merchant=?",
+                "select distinct account from receipt_audit a where merchant=? and id=(select max(id) from receipt_audit where target=a.target)",
                 (fingerprint(s, "merchant", merchant),),
             )
         }
@@ -228,10 +233,16 @@ def allocate(amount, weights):
     ]
 
 
+def allocation_order(a):
+    # Apply targeted discounts before basket discounts. Tender comes last.
+    priority = ("discount", "tax", "fee", "membership", "tip", "other", "payment")
+    return (priority.index(a.kind), a.item is None, a.item or 0, a.category, a.cents)
+
+
 def calculate(d, cats, notes):
     require(d.currency.upper() == "USD", "Only USD receipts are supported.")
     require(
-        d.items and d.merchant and d.date and d.total > 0,
+        d.items and norm(d.merchant) and d.date and d.total > 0,
         "Enter the merchant, date, total and items.",
     )
     date.fromisoformat(d.date)
@@ -246,7 +257,7 @@ def calculate(d, cats, notes):
         )
         values.append(i.cents)
         groups[i.category].append(i)
-    for a in sorted(d.adjustments, key=lambda a: a.kind != "discount"):
+    for a in sorted(d.adjustments, key=allocation_order):
         require(
             a.cents and not (a.category and a.item is not None),
             "Choose one allocation per adjustment.",
@@ -297,10 +308,21 @@ def product(s, merchant, name):
     return fingerprint(s, "product", norm(merchant), norm(name))
 
 
+def overlaps(items):
+    seen = {}
+    warnings = []
+    for n, i in enumerate(items):
+        k = (norm(i.name), i.cents)
+        if k in seen and seen[k] != i.page:
+            warnings.append(n)
+        seen[k] = i.page
+    return warnings
+
+
 def suggest(s, d, cats):
-    keys = {
-        product(s, merchant, i.name) for merchant in (d.merchant, "") for i in d.items
-    }
+    merchants = (d.merchant, "") if norm(d.merchant) else ("",)
+    products = [tuple(product(s, m, i.name) for m in merchants) for i in d.items]
+    keys = {key for row in products for key in row}
     known = {
         r["product"]: r
         for r in s.store.run(
@@ -308,40 +330,55 @@ def suggest(s, d, cats):
             (json.dumps(sorted(keys)),),
         )
     }
-    seen = {}
-    warnings = []
-    for n, i in enumerate(d.items):
-        k = (norm(i.name), i.cents)
-        if k in seen and seen[k] != i.page:
-            warnings.append(n)
-        seen[k] = i.page
+    for i, row in zip(d.items, products, strict=True):
         if i.category not in cats or i.confidence == "low":
             i.category = ""
             i.confidence = "low"
-        for merchant in (d.merchant, ""):
-            record = known.get(product(s, merchant, i.name))
+        for key in row:
+            record = known.get(key)
             if record and record["category"] in cats:
                 i.category = record["category"]
                 i.confidence = "high" if record["streak"] >= 3 else "medium"
                 break
-    return warnings
 
 
-def learn(db, s, d, revision=False):
+def learn(db, s, d, target, revision):
+    """One active vote per purchase and product. Rebuild only affected streaks."""
+    affected = {
+        row[0]
+        for row in db.execute(
+            "select product from receipt_vote where target=?", (target,)
+        )
+    }
+    db.execute("delete from receipt_vote where target=?", (target,))
     votes = defaultdict(set)
+    require(norm(d.merchant), "Check the merchant name.")
     for i in d.items:
         votes[product(s, d.merchant, i.name)].add(i.category)
         if i.universal:
             votes[product(s, "", i.name)].add(i.category)
     for key, cats in votes.items():
-        if len(cats) > 1:
-            db.execute("delete from receipt_learning where product=?", (key,))
-            continue
+        # Conflicting choices break a streak without guessing a category.
+        category = next(iter(cats)) if len(cats) == 1 else None
         db.execute(
-            """insert into receipt_learning values(?,?,1) on conflict(product) do update set
-            streak=case when category<>excluded.category then 1 when ? then streak else streak+1 end,category=excluded.category""",
-            (key, next(iter(cats)), revision),
+            "insert into receipt_vote values(?,?,?,?)",
+            (target, key, category, revision),
         )
+    for key in affected | votes.keys():
+        db.execute("delete from receipt_learning where product=?", (key,))
+        rows = db.execute(
+            "select category from receipt_vote where product=? order by revision desc limit 3",
+            (key,),
+        ).fetchall()
+        if rows and (category := rows[0][0]):
+            streak = 1
+            for row in rows[1:]:
+                if row[0] != category:
+                    break
+                streak += 1
+            db.execute(
+                "insert into receipt_learning values(?,?,?)", (key, category, streak)
+            )
 
 
 def plan(s, p, refs, session):
@@ -376,6 +413,10 @@ def plan(s, p, refs, session):
     )
     require(
         not d.adjustments or p.confirmed, "Confirm the adjustments before proceeding."
+    )
+    require(
+        p.overlap_checked or not overlaps(d.items),
+        "Check repeated items across pages before proceeding.",
     )
     merchant = norm(d.merchant)
     keys = [
@@ -458,6 +499,7 @@ def plan(s, p, refs, session):
             "Review changed. Preview again.",
             409,
         )
+        db.execute("delete from receipt_seen where target=?", (t.id,))
         for key in keys:
             db.execute("insert or ignore into receipt_seen values(?,?)", (key, t.id))
             require(
@@ -468,9 +510,8 @@ def plan(s, p, refs, session):
                 "Receipt already used.",
                 409,
             )
-        learn(db, s, d, revision=bool(previous))
         totals = json.dumps([{k: r[k] for k in ("category", "amount")} for r in lines])
-        db.execute(
+        audit = db.execute(
             "insert into receipt_audit(target,version,merchant,account,totals,stamp,operation) values(?,?,?,?,?,?,?)",
             (
                 t.id,
@@ -482,6 +523,7 @@ def plan(s, p, refs, session):
                 kind,
             ),
         )
+        learn(db, s, d, t.id, audit.lastrowid)
     log(
         "receipt_simulated", target_ref=ref(t.id), operation=kind, categories=len(lines)
     )

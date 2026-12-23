@@ -66,7 +66,8 @@ async function request(op, data = {}) {
     throw Error(result.detail);
   }
   if (!response.ok) throw Error(result.detail || "Request failed.");
-  if (result.expires) expires = result.expires * 1000;
+  if (result.remaining !== undefined)
+    expires = Math.max(expires, Date.now() + result.remaining * 1000);
   return result;
 }
 function end(message) {
@@ -120,7 +121,11 @@ for (const event of ["input", "pointerdown", "keydown"])
 $("extend").onclick = () => run(() => request("touch"));
 $("request").onclick = () =>
   run(async () => {
-    await request("request");
+    const r = await request("request");
+    if (!r.requested)
+      return status(
+        "Link requests are limited to one per minute and five per hour. Check your inbox or try again later.",
+      );
     $("request").disabled = true;
     status("Check your review inbox. Please allow a minute for delivery.");
   });
@@ -136,10 +141,41 @@ function invalidate() {
   $("final").hidden = true;
   $("revision").checked = false;
 }
-const pages = capture($, el, button, run, () => {
-  image = "";
+function clearDraft() {
+  clearTimeout(delay);
+  sequence++;
   invalidate();
+  image = "";
+  draft = null;
+  $("editor").hidden = true;
+  for (const id of [
+    "items",
+    "adjustments",
+    "balance",
+    "summary",
+    "warning",
+    "difference",
+  ])
+    $(id).replaceChildren();
+  for (const id of ["merchant", "date", "number", "total"]) $(id).value = "";
+  $("notes").value = "minimal";
+  $("balance").replaceChildren();
+  showOverlaps([]);
+}
+const pages = capture($, el, button, run, () => {
+  if (!draft) return;
+  clearDraft();
+  choose(null);
+  status("Pages changed. Extract again or enter items manually.");
 });
+function showOverlaps(rows) {
+  $("verifyOverlap").hidden = !rows.length;
+  $("warning").textContent = rows.length
+    ? "Check possible overlapping items at rows " +
+      rows.map((n) => n + 1).join(", ") +
+      "."
+    : "";
+}
 function options(values, empty) {
   return { "": empty, ...values };
 }
@@ -240,8 +276,7 @@ function edit(data) {
 }
 $("manual").onclick = () => {
   if (draft && !confirm("Discard current item edits?")) return;
-  image = "";
-  $("warning").textContent = "";
+  clearDraft();
   edit({
     merchant: selected?.merchant || "",
     date: selected?.date || "",
@@ -273,8 +308,10 @@ $("extract").onclick = () =>
     if (draft && !confirm("Replace current edits with a new extraction?"))
       return;
     const payload = { pages: pages() };
+    clearDraft();
     let r = await request("extract", payload);
     if (r.duplicate) {
+      if (selected?.id !== r.duplicate) choose(null);
       $("selected").replaceChildren(
         el("strong", "Previously reviewed"),
         formatTotals(r.previous),
@@ -282,6 +319,7 @@ $("extract").onclick = () =>
       $("match").scrollIntoView();
       if (selected?.id !== r.duplicate)
         throw Error("Choose the original transaction to revise this receipt.");
+      choose(selected);
       if (
         !confirm(
           "This receipt was already processed. Re-extract to revise the simulation?",
@@ -289,14 +327,13 @@ $("extract").onclick = () =>
       )
         return;
       r = await request("extract", { ...payload, revise: r.duplicate });
-      choose(selected);
+      if (r.duplicate) {
+        choose(null);
+        throw Error("The original purchase changed. Check the match again.");
+      }
     }
     image = r.fingerprint;
-    $("warning").textContent = r.overlap.length
-      ? "Check possible overlapping items at rows " +
-        r.overlap.map((n) => n + 1).join(", ") +
-        ". Remove duplicates before approval."
-      : "";
+    showOverlaps(r.overlap);
     edit(r.draft);
     if (!selected) await search(true);
     $("match").scrollIntoView();
@@ -462,7 +499,10 @@ function balance(reset = true) {
   invalidate();
   clearTimeout(delay);
   sequence++;
-  if (reset) $("confirmed").checked = false;
+  if (reset) {
+    $("confirmed").checked = false;
+    $("overlapChecked").checked = false;
+  }
   $("verify").hidden = !draft.adjustments.length;
   const missing = draft.items.filter(
     (i) => !cats[i.category] || !i.name.trim() || !i.cents,
@@ -517,15 +557,19 @@ function balance(reset = true) {
       }),
     );
   }
-  $("preview").disabled =
-    !selected ||
-    !!missing ||
-    !draft.items.length ||
-    total !== amount ||
-    total !== paid ||
-    !draft.date ||
-    !draft.merchant ||
-    (!!draft.adjustments.length && !$("confirmed").checked);
+  function updatePreview() {
+    $("preview").disabled =
+      !selected ||
+      !!missing ||
+      !draft.items.length ||
+      total !== amount ||
+      total !== paid ||
+      !draft.date ||
+      !draft.merchant ||
+      (!$("verifyOverlap").hidden && !$("overlapChecked").checked) ||
+      (!!draft.adjustments.length && !$("confirmed").checked);
+  }
+  updatePreview();
   $("balance").replaceChildren();
   if (
     !missing &&
@@ -538,15 +582,18 @@ function balance(reset = true) {
     delay = setTimeout(async () => {
       try {
         const r = await request("totals", draft);
-        if (sequence === current)
+        if (sequence === current) {
+          showOverlaps(r.overlap);
+          updatePreview();
           $("balance").replaceChildren(formatTotals(r.lines));
+        }
       } catch (e) {
         if (sequence === current) $("balance").textContent = e.message;
       }
     }, 600);
   }
 }
-$("confirmed").onchange = () => balance(false);
+$("overlapChecked").onchange = $("confirmed").onchange = () => balance(false);
 function proposal() {
   const { account, id, date, version } = selected;
   return {
@@ -554,6 +601,7 @@ function proposal() {
     draft,
     notes: $("notes").value,
     confirmed: $("confirmed").checked,
+    overlap_checked: $("overlapChecked").checked,
     fingerprint: image,
   };
 }

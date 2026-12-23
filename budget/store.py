@@ -16,7 +16,10 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS receipt_session(id TEXT PRIMARY KEY,started REAL,expires REAL,image TEXT);
 CREATE TABLE IF NOT EXISTS receipt_audit(id INTEGER PRIMARY KEY,target TEXT,version TEXT,merchant TEXT,account TEXT,totals TEXT,stamp REAL,operation TEXT);
 CREATE INDEX IF NOT EXISTS receipt_target ON receipt_audit(target,id);
+CREATE TABLE IF NOT EXISTS receipt_vote(target TEXT,product TEXT,category TEXT,revision INTEGER,PRIMARY KEY(target,product));
+CREATE INDEX IF NOT EXISTS receipt_product ON receipt_vote(product,revision DESC);
 CREATE TABLE IF NOT EXISTS receipt_seen(fingerprint TEXT PRIMARY KEY,target TEXT);
+CREATE INDEX IF NOT EXISTS receipt_seen_target ON receipt_seen(target);
 CREATE TABLE IF NOT EXISTS receipt_usage(month TEXT PRIMARY KEY,micros INTEGER,calls INTEGER);
 CREATE TABLE IF NOT EXISTS receipt_learning(product TEXT PRIMARY KEY,category TEXT,streak INTEGER);
 CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,state TEXT DEFAULT 'pending',version INTEGER DEFAULT 1,due REAL DEFAULT 0,issued REAL,decision TEXT,decided REAL,attempts INTEGER DEFAULT 0);
@@ -128,6 +131,12 @@ class Store:
             "select 1 from pragma_table_info('review_form') where name='message_id'"
         ).fetchone():
             db.execute("alter table review_form add column message_id text")
+        if not db.execute(
+            "select 1 from pragma_table_info('receipt_session') where name='attempts'"
+        ).fetchone():
+            db.execute(
+                "alter table receipt_session add column attempts integer not null default 0"
+            )
         db.commit()
 
     def enqueue(self, mid):

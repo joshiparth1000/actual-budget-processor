@@ -20,6 +20,7 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
           .venv/bin/python -m pytest -q
+          node tests/receipt_ui.test.mjs
   publish:
     needs: test
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

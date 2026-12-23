@@ -41,7 +41,7 @@ def exchange(s, token):
         )
         db.execute("delete from receipt_session where expires<=?", (now,))
         db.execute(
-            "insert into receipt_session values(?,?,?,null)",
+            "insert into receipt_session(id,started,expires) values(?,?,?)",
             (access.digest(secret), now, now + 900),
         )
     return {"session": secret, "expires": now + 900}
@@ -52,13 +52,20 @@ def handle(s, op, data, auth):
         token = access.issue(s.store, "receipt")
         if token:
             origin = s.api.env["PUBLIC_URL"].rstrip("/")
-            s.reviews.message(
-                access.digest(token),
-                "Review a receipt",
-                f'<p><a href="{origin}/receipts#{token}">Open receipt review</a></p><p>Open once within 15 minutes. If you did not request this, ignore this message.</p>',
-            )
+            try:
+                s.reviews.message(
+                    access.digest(token),
+                    "Review a receipt",
+                    f'<p><a href="{origin}/receipts#{token}">Open receipt review</a></p><p>Open once within 15 minutes. If you did not request this, ignore this message.</p>',
+                )
+            except Exception:
+                s.store.run(
+                    "delete from access where purpose='receipt' and hash=? and expires>0",
+                    (access.digest(token),),
+                )
+                raise
             log("receipt_access_sent")
-        return {"requested": True}
+        return {"requested": bool(token)}
     if op == "open":
         require(isinstance(data.get("token"), str), EXPIRED, 410)
         return exchange(s, data["token"])
@@ -82,10 +89,11 @@ def handle(s, op, data, auth):
         draft = receipt.Draft.model_validate(data)
         cats = {i.category for i in [*draft.items, *draft.adjustments] if i.category}
         result["lines"], _ = receipt.calculate(draft, cats, "minimal")
+        result["overlap"] = receipt.overlaps(draft.items)
         return result
     if op not in {"search", "extract", "suggest", "preview", "approve"}:
         raise HTTPException(404)
-    refs = receipt.references(s)
+    refs = receipt.references(s, op)
     if op == "search":
         result.update(
             accounts=refs["accounts"],
@@ -155,7 +163,10 @@ def mount(app, s):
         try:
             data = json.loads(body)
             require(isinstance(data, dict), "Check the submitted fields.")
-            return await run_in_threadpool(handle, s, op, data, auth)
+            result = await run_in_threadpool(handle, s, op, data, auth)
+            if "expires" in result:
+                result["remaining"] = max(0, result["expires"] - time.time())
+            return result
         except HTTPException:
             raise
         except (ValueError, RecursionError) as exc:

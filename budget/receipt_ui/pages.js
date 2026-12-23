@@ -25,9 +25,9 @@ async function decode(file, remaining) {
       disableFontFace: true,
       maxImageSize: 24000000,
     });
-    const doc = await task.promise;
     const out = [];
     try {
+      const doc = await task.promise;
       if (doc.numPages > remaining)
         throw Error("Use at most five pages per receipt.");
       for (let n = 1; n <= doc.numPages; n++) {
@@ -69,8 +69,8 @@ async function decode(file, remaining) {
 
 export function capture($, el, button, run, changed) {
   const pages = [];
-  function render() {
-    changed();
+  function render(modified = true) {
+    if (modified) changed();
     $("consent").checked = false;
     $("send").hidden = !pages.length;
     $("pages").replaceChildren();
@@ -83,8 +83,8 @@ export function capture($, el, button, run, changed) {
       $("pages").append(box);
       let mode = "",
         start = null;
-      function update(next) {
-        pages[index] = { image: next, undo: image };
+      function update(next, pending = "") {
+        pages[index] = { image: next, undo: image, pending };
         render();
       }
       function move(step) {
@@ -94,10 +94,13 @@ export function capture($, el, button, run, changed) {
         render();
       }
       function select(tool) {
+        $("consent").checked = false;
+        pages[index].pending = tool;
         mode = tool;
         c.className = "draw";
         info.textContent = "Drag a rectangle to " + tool;
       }
+      if (pages[index].pending) select(pages[index].pending);
       tools.append(
         button("Mask", () => select("mask")),
         button("Crop", () => select("crop")),
@@ -107,10 +110,10 @@ export function capture($, el, button, run, changed) {
           ctx.translate(image.height, 0);
           ctx.rotate(Math.PI / 2);
           ctx.drawImage(image, 0, 0);
-          update(next);
+          update(next, mode);
         }),
       );
-      if (undo) tools.append(button("Undo", () => update(undo)));
+      if (undo) tools.append(button("Undo", () => update(undo, mode)));
       if (index) tools.append(button("Earlier", () => move(-1)));
       if (index < pages.length - 1)
         tools.append(button("Later", () => move(1)));
@@ -144,29 +147,31 @@ export function capture($, el, button, run, changed) {
         ];
       }
       c.onpointerdown = (e) => {
-        if (mode) {
+        if (mode && !start) {
           c.setPointerCapture(e.pointerId);
           start = point(e);
+          start.pointer = e.pointerId;
           $("consent").checked = false;
         }
       };
       c.onpointermove = (e) => {
-        if (!start) return;
+        if (start?.pointer !== e.pointerId) return;
         const ctx = c.getContext("2d");
         ctx.drawImage(image, 0, 0);
         ctx.fillStyle = mode === "mask" ? "black" : "#00796766";
         ctx.fillRect(...rect(e));
       };
-      c.onpointercancel = () => {
+      c.onpointercancel = c.onlostpointercapture = (e) => {
+        if (start?.pointer !== e.pointerId) return;
         start = null;
-        render();
+        render(false);
       };
       c.onpointerup = (e) => {
-        if (!start) return;
+        if (start?.pointer !== e.pointerId) return;
         const r = rect(e);
         start = null;
         if (r[2] < 2 || r[3] < 2) {
-          render();
+          render(false);
           return;
         }
         if (mode === "crop") update(flatten(image, ...r));
@@ -195,6 +200,13 @@ export function capture($, el, button, run, changed) {
         }
       }, "Preparing local preview…");
   }
-  return () =>
-    pages.map((p) => p.image.toDataURL("image/jpeg", 0.88).split(",")[1]);
+  return () => {
+    if (pages.some((p) => p.pending))
+      throw Error(
+        "Finish the mask or crop on each page, or remove the unfinished page.",
+      );
+    return pages.map(
+      (p) => p.image.toDataURL("image/jpeg", 0.88).split(",")[1],
+    );
+  };
 }

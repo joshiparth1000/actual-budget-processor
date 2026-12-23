@@ -2,6 +2,7 @@ import base64
 import io
 import json
 import re
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -13,6 +14,7 @@ from test_processor import REFS, build
 
 from budget import receipt as rc
 from budget.access import issue
+from budget.store import Store
 from budget.web import create
 
 
@@ -33,6 +35,7 @@ def service(tmp_path):
             dict(id="bad", hidden=True),
         ],
     )
+    s.api.actual = lambda path: s.api.references()[path.lstrip("/")]
     s.api.existing = [
         dict(
             id="tx",
@@ -324,11 +327,191 @@ def test_local_totals_and_learning_revisions(service):
     assert len(c.post("/receipts/totals", json=draft).json()["lines"]) == 2
     d = rc.Draft.model_validate(draft)
     with service.store.connect() as db:
-        rc.learn(db, service, d)
-        rc.learn(db, service, d, revision=True)
+        rc.learn(db, service, d, "tx", 1)
+        rc.learn(db, service, d, "tx", 2)
     assert {
         r["streak"] for r in service.store.run("select streak from receipt_learning")
     } == {1}
     d.items[0].category = ""
     rc.suggest(service, d, {"a", "b"})
     assert d.items[0].category == "a"
+
+
+def fresh(service):
+    service.store.run("update access set created=0")
+    return opened(service)
+
+
+def test_revision_releases_old_receipt_and_rolls_back_on_failure(service):
+    c = opened(service)
+    p = sample(c)
+    p["draft"]["number"] = "old"
+    p["draft"]["items"][0]["universal"] = True
+    preview(c, p)
+    assert c.post("/receipts/approve", json=p).is_success
+    old = service.store.run("select * from receipt_seen")
+    assert len(old) == 2
+    c = fresh(service)
+    p = sample(c)
+    p["draft"].update(
+        merchant="New store", items=[dict(name="new", cents=1234, category="b")]
+    )
+    preview(c, p)
+    p["revision"] = True
+    service.store.run(
+        "create trigger fail_vote before insert on receipt_vote begin select raise(abort,'fail'); end"
+    )
+    assert c.post("/receipts/approve", json=p).status_code == 503
+    assert service.store.run("select * from receipt_seen") == old
+    assert len(service.store.run("select * from receipt_vote")) == 3
+    service.store.run("drop trigger fail_vote")
+    assert c.post("/receipts/approve", json=p).is_success
+    assert len(service.store.run("select * from receipt_audit")) == 2
+    assert len(service.store.run("select * from receipt_learning")) == 1
+    assert len(service.store.run("select * from receipt_vote")) == 1
+    assert len(service.store.run("select * from receipt_seen")) == 1
+    service.api.existing[0]["id"] = "other"
+    c = fresh(service)
+    p = sample(c)
+    p["draft"]["number"] = "old"
+    preview(c, p)
+    assert not service.api.posts and not service.api.writes
+
+
+def test_revision_preserves_other_purchases(service):
+    c = opened(service)
+    d = rc.Draft.model_validate(sample(c)["draft"])
+    with service.store.connect() as db:
+        rc.learn(db, service, d, "first", 1)
+        d.items[0].category = "b"
+        rc.learn(db, service, d, "second", 2)
+        d.items.pop(0)
+        rc.learn(db, service, d, "second", 3)
+    assert sorted(
+        (r["category"], r["streak"])
+        for r in service.store.run("select * from receipt_learning")
+    ) == [("a", 1), ("b", 2)]
+
+
+def test_reordered_adjustments(service):
+    from itertools import permutations
+
+    c = opened(service)
+    d = sample(c)["draft"]
+    d["items"][0].update(taxable=True)
+    d["items"][1].update(taxable=False, cents=1000)
+    d["total"] = 2400
+    tax = dict(kind="tax", cents=200)
+    fee = dict(kind="fee", cents=200)
+    for pair in permutations([tax, fee]):
+        r = c.post("/receipts/totals", json=dict(d, adjustments=pair))
+        assert [x["amount"] for x in r.json()["lines"]] == [-1309, -1091]
+    d["total"] = 2100
+    adjustments = [
+        tax,
+        fee,
+        dict(kind="discount", item=0, cents=-100),
+        dict(kind="discount", cents=-200),
+        dict(kind="payment", cents=-100),
+    ]
+    results = set()
+    for order in permutations(adjustments):
+        draft = rc.Draft.model_validate(dict(d, adjustments=list(order)))
+        lines, paid = rc.calculate(draft, {"a", "b"}, "minimal")
+        assert paid == 2000
+        results.add(tuple(row["amount"] for row in lines))
+    assert len(results) == 1
+
+
+def test_delivery_failure_releases_cooldown(service, monkeypatch):
+    c = client(service)
+    with monkeypatch.context() as m:
+
+        def fail(*args):
+            raise RuntimeError("failed")
+
+        m.setattr(service.reviews, "message", fail)
+        assert c.post("/receipts/request", json={}).status_code == 503
+    assert c.post("/receipts/request", json={}).json()["requested"]
+    assert not c.post("/receipts/request", json={}).json()["requested"]
+    assert len(service.api.sent) == 1
+
+
+def test_overlap_and_merchant_guards(service):
+    c = opened(service)
+    p = sample(c)
+    p["draft"]["merchant"] = "---"
+    assert c.post("/receipts/preview", json=p).status_code == 422
+    p["draft"]["merchant"] = "Shop"
+    p["draft"]["items"] = [
+        dict(name="tea", cents=617, category="a", page=n) for n in [1, 2]
+    ]
+    assert c.post("/receipts/totals", json=p["draft"]).json()["overlap"] == [1]
+    assert c.post("/receipts/preview", json=p).status_code == 422
+    p["overlap_checked"] = True
+    preview(c, p)
+    assert (
+        c.post("/receipts/approve", json=dict(p, overlap_checked=False)).status_code
+        == 422
+    )
+    assert c.post("/receipts/approve", json=p).is_success
+
+
+def test_attempts_and_reference_scope(service, monkeypatch):
+    c = opened(service)
+    calls = []
+    paths = []
+
+    def respond(req):
+        calls.append(req.url.path)
+        return httpx.Response(503)
+
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    service.api.http = httpx.Client(transport=httpx.MockTransport(respond))
+    actual = service.api.actual
+    service.api.actual = lambda path: paths.append(path) or actual(path)
+    payload = dict(pages=[page("red")])
+    assert [
+        c.post("/receipts/extract", json=payload).status_code for _ in range(4)
+    ] == [503, 503, 429, 429]
+    assert calls == ["/v1/chat/completions"] * 5
+    assert set(paths) == {"/categories"}
+    p = sample(c)
+    paths.clear()
+    preview(c, p)
+    assert set(paths) == {"/categories", "/accounts"}
+    assert c.post("/receipts/approve", json=p).is_success
+
+
+def test_two_sessions_cannot_approve_same_purchase(service):
+    a, b = opened(service), fresh(service)
+    pairs = [(c, sample(c)) for c in (a, b)]
+    for c, p in pairs:
+        preview(c, p)
+    with ThreadPoolExecutor(2) as pool:
+        codes = list(
+            pool.map(
+                lambda pair: (
+                    pair[0].post("/receipts/approve", json=pair[1]).status_code
+                ),
+                pairs,
+            )
+        )
+    assert sorted(codes) == [200, 409]
+    assert len(service.store.run("select * from receipt_audit")) == 1
+
+
+def test_upgrade_previous_receipt_session(tmp_path):
+    path = tmp_path / "previous.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "create table receipt_session(id text primary key,started real,expires real,image text)"
+        )
+        db.execute("insert into receipt_session values('old',1,901,'image')")
+    db.close()
+    for _ in range(2):
+        store = Store(path)
+        assert store.run("select id,image,attempts from receipt_session") == [
+            dict(id="old", image="image", attempts=0)
+        ]
+        assert store.run("pragma quick_check") == [{"quick_check": "ok"}]
