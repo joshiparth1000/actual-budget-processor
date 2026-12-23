@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import time
 from email.message import EmailMessage
 
 import httpx
@@ -8,6 +9,7 @@ import httpx
 from . import access, rules
 from .integrations.http import segment
 from .log import context, log, ref, traced_rows
+from .models import Outcome, State
 from .store import sign
 from .templates import render_review
 
@@ -20,26 +22,52 @@ class Reviews:
         self.live = api.live
         self.env = api.env
 
-    def message(self, identifier, subject, content):
-        msg = EmailMessage()
-        msg["To"] = self.env["REVIEW_TO"]
-        msg["Subject"] = ("" if self.live else "[DRY RUN] ") + re.sub(
-            r"[\r\n]+", " ", subject
-        )[:180]
+    def message_id(self, identifier):
         domain = self.env["PUBLIC_URL"].split("/")[2].split(":")[0]
         mid = (
             hashlib.sha256((str(self.live) + identifier).encode()).hexdigest()
             + "@"
             + domain
         )
+        return mid
+
+    def sent_copy(self, identifier):
+        mid = self.message_id(identifier)
+        found = next(iter(self.api.search("in:sent rfc822msgid:" + mid)), None)
+        if found:
+            return self.api.gmail(
+                "messages/" + segment(found), params={"format": "minimal"}
+            )
+        return None
+
+    def message(self, identifier, subject, content):
+        msg = EmailMessage()
+        msg["To"] = self.env["REVIEW_TO"]
+        msg["Subject"] = ("" if self.live else "[DRY RUN] ") + re.sub(
+            r"[\r\n]+", " ", subject
+        )[:180]
+        mid = self.message_id(identifier)
         msg["Message-ID"] = "<" + mid + ">"
         msg.set_content(content, subtype="html")
-        found = next(iter(self.api.search("in:sent rfc822msgid:" + mid)), None)
-        return (
-            self.api.gmail("messages/" + segment(found), params={"format": "minimal"})
-            if found
-            else self.api.send_review(msg)
+        return self.sent_copy(identifier) or self.api.send_review(msg)
+
+    def recover_notice(self, row):
+        """Reconcile a lost Gmail response before replacing an expiring link."""
+        outstanding = self.store.run(
+            "select * from notice where item=? and sent is null order by id desc limit 1",
+            (row["id"],),
         )
+        if not outstanding:
+            return
+        old = outstanding[0]
+        found = self.sent_copy(old["nonce"])
+        if found:
+            self.store.sent(old["id"], found)
+        elif old["created"] < time.time() - 60:
+            self.store.run(
+                "delete from notice where id=? and sent is null", (old["id"],)
+            )
+            self.store.run("delete from recipient where nonce=?", (old["nonce"],))
 
     def evidence(self, row, t):
         if row["evidence"]:
@@ -60,12 +88,41 @@ class Reviews:
 
     def send(self, row):
         item = row["id"]
+        self.recover_notice(row)
+        t = json.loads(row["payload"])
+        # Only suppress a review when the original Gmail row is independently verified.
+        if t.get("account") and t.get("date") and t.get("amount_cents"):
+            try:
+                ledger = self.api.lookup(
+                    t["account"], rules.shift(t["date"], -3), rules.shift(t["date"], 3)
+                )
+                exact = rules.exact_rows(t, ledger)
+                if (
+                    len(exact) == 1
+                    and exact[0].get("date") == t["date"]
+                    and not row["reason"]
+                    and rules.verified_source(t, row["mid"], exact[0])
+                    and rules.match(t, row["mid"], ledger, {"payees": []}, True)[0]
+                    == "matched"
+                ):
+                    if not self.live:
+                        self.store.predict(
+                            dict(row, t=t), "review", t.get("review_reason")
+                        )
+                    self.store.transition(
+                        row,
+                        State.VERIFIED if self.live else State.DONE,
+                        "Verified posting before review",
+                        Outcome.DUPLICATE,
+                    )
+                    return
+            except (ValueError, TypeError, httpx.HTTPError):
+                log("review_lookup_unavailable", item=item)
         if self.live and not row["reminder"]:
             self.api.modify(row["mid"], ["review"], ["queued", "processing"])
         notice = self.store.notice(item, self.env["REVIEW_TO"])
         if not notice:
             return
-        t = json.loads(row["payload"])
         t["link_days"] = self.store.limits.review_days
         reason = row["reason"] or t.get("review_reason") or t.get("message")
         title, content = render_review(
@@ -93,6 +150,13 @@ class Reviews:
         )
 
     def cleanup(self):
+        # A decision can arrive after Gmail accepts the send but before we save its ID.
+        for item in self.store.run("""select distinct i.id from item i join notice n on n.item=i.id
+            where n.sent is null and i.state in ('verified','completed')"""):
+            try:
+                self.recover_notice(item)
+            except Exception as exc:
+                log("notice_recovery_failed", item=item["id"], error=type(exc).__name__)
         for row in traced_rows(self.store.outstanding_notices(), "cleanup"):
             try:
                 if self.live:

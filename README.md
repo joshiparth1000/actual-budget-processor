@@ -74,7 +74,7 @@ For local browser testing, run `npm ci --omit=optional --ignore-scripts` in `bud
 
 The prediction table stores the initial verdict, timestamp, classification and reason or match ID. Join prediction.item to item.id for the current payload, Gmail ID, index and eventual decision. Edit & Approve replaces item.payload and records the previous payload in audit.detail under the edited event. Mail ingestion failures remain on mail.error. The audit table stores local processing events. No email bodies or credentials are intentionally logged. Keep records private.
 
-For an offline comparison, supply one normalized JSON line per n8n candidate for the same observation window. Include mid (Gmail message ID), index, verdict (import, review, matched or defer), account, date, merchant, amount_cents, category, imported_id, review_classification, import_cleared (default true), auto_clear_on (default null), and optionally decision. The tool compares the initial prediction verdict alongside the current item payload. Use a pre-edit snapshot for original field comparisons or check edited rows separately against the audit history. Use a consistent SQLite backup including committed WAL data.
+For an offline comparison, supply one normalized JSON line per n8n candidate for the same observation window. Include mid (Gmail message ID), index, verdict (import, review, matched or defer), account, date, merchant, amount_cents, category, imported_id, review_classification, import_cleared (default true), auto_clear_on (default null), and optionally decision. The tool compares the original verdict and first pre-edit payload when available. Decisions, message-level evidence counted per item and final outcomes have separate totals. Supply both --start and --end as UTC Unix seconds to filter mail creation and baseline observed_at over the same half-open interval. Use a consistent SQLite backup including committed WAL data.
 
     python tools/compare.py /path/to/dry-run.sqlite /private/n8n.jsonl
 
@@ -137,6 +137,21 @@ The single server process handles SIGTERM and SIGINT directly. It waits for sche
 
 ## Worker recovery and monitoring
 
-Run one replica with Recreate. A single writer handles decisions, statement actions, schedule creation, imports and clearing. SQLite leases renew every 30 seconds. A failed integrity check stops processing and fails readiness. After MAX_ATTEMPTS failed extraction attempts (default eight), inspect jobs with `python -m budget.jobs` in the processor container. Requeue a specific failed extraction with `python -m budget.jobs --retry ID`. Output contains hashed message references. Maintenance runs daily at 03:30 Phoenix time. Back up the database using the SQLite backup API before upgrading. Schema version 2 retains prior notices and rebuilds field scores.
+Run one replica with Recreate. A single writer handles decisions, statement actions, schedule creation, imports and clearing. SQLite leases renew every 30 seconds. A failed integrity check stops processing and fails readiness. After MAX_ATTEMPTS failed extraction attempts (default eight), inspect jobs with `python -m budget.jobs` in the processor container. Requeue a specific failed extraction with `python -m budget.jobs --retry ID`. Output contains hashed message references. Maintenance runs daily at 03:30 Phoenix time. No scheduled backups are created. If explicitly requested, use the SQLite backup API to export to private off-volume storage. Keep only the latest verified export. To restore, stop the worker, restore into a fresh directory without stale WAL files, run PRAGMA quick_check and verify the mode and item counts before starting one replica. Schema version 2 retains prior notices and rebuilds field scores.
 
 The Service advertises the internal Prometheus endpoint to Alloy. Keep `/metrics`, `/healthz` and `/readyz` off public ingress. Run `python tools/monitoring.py` to regenerate dashboard and alert JSON. Set `GRAFANA_FOLDER_UID`, `GRAFANA_PROMETHEUS_UID` and `GRAFANA_LOKI_UID` for a dedicated folder and existing data sources. Run `python tools/provision.py` to render a local plan. To publish, set `GRAFANA_URL` and a separate restricted `GRAFANA_SERVICE_TOKEN` with dashboard and alert provisioning access, then run `python tools/provision.py --apply`. The command updates the processor dashboard and group, verifies both and leaves contact points and notification policy unchanged. Check routing for the service label `actual-budget-processor`. The unexpected-live alert intentionally assumes dry-run operation. Revisit it before an approved cutover.
+
+
+### Deployment and verification
+
+Use `kubectl apply -k deploy/running` for the scheduled dry-run processor. The staging overlay disables workers. Both target the same workload, so applying staging stops scheduling. The running overlay sets SCHEDULER_REQUIRED=true so readiness fails if scheduling is disabled. Verify the effective configuration with
+
+    kubectl -n automation get deployment actual-budget-processor -o json | python tools/check_deployment.py running
+
+Check scheduler_enabled, never_polled, approval_age_seconds, oldest_pending_notice_seconds, held_deposits and expired_schedules under the budget_processor_ prefix. The last successful poll timestamp starts at zero.
+
+### Safety checks
+
+Conflicting identifiers and ambiguous import results require review. Only verified held deposits tracked by the processor qualify for automatic clearing. A matching posting can resolve a pending review as a duplicate before delivery or a reminder. Earlier predictions are preserved. Schedule proposals use cleared transactions and preserve the monthly anchor. Expired single recommendations are marked expired. Grouped delivery reserves all versions before sending.
+
+Identical receipt baskets for different transactions require distinct receipt numbers and explicit confirmation. Duplicate images and duplicate receipt identifiers remain blocked. Use explicit returns for credits.

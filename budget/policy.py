@@ -43,18 +43,29 @@ def summary_agrees(parsed, rows, diff):
             or t["state"] != "ready"
         ):
             return False
-        if reference and (
-            len(reference) < 8
-            or not any(word.startswith(reference) for word in description.split())
+        if description == merchant and not reference and t["date"] == source["date"]:
+            continue
+        # An ACH descriptor must start immediately after the complete merchant.
+        detail = re.fullmatch(
+            r"(MONEYLINE|PAYMENT) (\d{6}) ([A-Z0-9]+)(?: .*)?",
+            description[len(merchant) + 1 :],
+        )
+        if not detail or not reference or len(reference) < 8:
+            return False
+        kind, stamp, trace = detail.groups()
+        # PAYMENT can append a five-letter name code to a nine-digit trace.
+        if trace != reference and not (
+            kind == "PAYMENT"
+            and re.fullmatch(r"\d{9}", reference)
+            and re.fullmatch(reference + r"[A-Z]{5}", trace)
         ):
             return False
-        if t["date"] != source["date"]:
-            if not valid_summary_date(t, source, description):
-                return False
+        if not valid_summary_date(t, source, stamp):
+            return False
     return True
 
 
-def valid_summary_date(t, source, description):
+def valid_summary_date(t, source, stamp):
     try:
         embedded = date.fromisoformat(t["date"])
         posted = date.fromisoformat(source["date"])
@@ -62,18 +73,15 @@ def valid_summary_date(t, source, description):
         return False
     return (
         source["amount_cents"] < 0
-        and 1 <= (posted - embedded).days <= 3
-        and any(
-            embedded.strftime(fmt) in description.split()
-            for fmt in ("%y%m%d", "%m%d%y")
-        )
+        and 0 <= (posted - embedded).days <= 3
+        and any(embedded.strftime(fmt) == stamp for fmt in ("%y%m%d", "%m%d%y"))
     )
 
 
 def enrich(store, parsed, observation, rows, refs):
     if not parsed or not observation:
         return
-    diff = json.loads(observation[5])
+    diff = json.loads(observation.differences)
     financial = any(
         x.split(".")[-1]
         in (
@@ -91,10 +99,13 @@ def enrich(store, parsed, observation, rows, refs):
     aligned = (
         financial
         and summary_agrees(parsed, rows, diff)
-        and observation[4]
-        and store.bindings(observation[4]) == {t["account"] for t in rows}
+        and observation.binding
+        and store.bindings(observation.binding) == {t["account"] for t in rows}
     )
     if aligned:
+        observation = observation._replace(
+            raw=observation.differences, differences="[]"
+        )
         log("summary_fields_verified", transactions=len(rows))
     for i, t in enumerate(rows):
         if t["state"] == "skipped":
@@ -121,10 +132,12 @@ def enrich(store, parsed, observation, rows, refs):
         source = parsed.rows[i]
         if source.get("merchant") and not financial:
             t["imported_payee"] = source["merchant"]
-        if not observation[4] or not norm(t["merchant"]):
+        if not observation.binding or not norm(t["merchant"]):
             continue
         scope = digest(
-            json.dumps([parsed.key, observation[4], t["account"], norm(t["merchant"])])
+            json.dumps(
+                [parsed.key, observation.binding, t["account"], norm(t["merchant"])]
+            )
         )
         t["scope"] = scope
         if diff or risk:
@@ -166,6 +179,8 @@ def enrich(store, parsed, observation, rows, refs):
             log("exemption_applied")
         else:
             t["remember"] = True
+
+    return observation
 
 
 DEFAULT_LIMITS = Limits()

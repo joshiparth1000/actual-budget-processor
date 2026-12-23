@@ -11,8 +11,8 @@ from .integrations.http import segment
 from .log import log
 from .patterns import digest
 from .recurring import advance, overlaps
-from .rules import ZONE, norm, shift
-from .statements import matches, protected
+from .rules import ZONE, norm, protected, shift
+from .statements import matches
 
 CHOICES = {
     "schedule": {
@@ -28,7 +28,6 @@ CHOICES = {
     },
     "investigate": {"keep": "Reviewed", "later": "Defer"},
     "exception": {},
-    "batch": {"bulk": "Approve eligible missing imports"},
 }
 TITLES = {
     "schedule": "Recurring transaction recommendations",
@@ -63,74 +62,108 @@ def decide(s, token, action):
         ).fetchone()
         if (
             not row
-            or action not in CHOICES[row["kind"]]
+            or action not in CHOICES.get(row["kind"], {})
             or not hmac.compare_digest(signed(s, row, action), token)
         ):
             return False
-        if action == "bulk":
-            members = json.loads(row["payload"])["members"]
-            for member, version in members:
-                if not db.execute(
-                    "select 1 from proposal where id=? and version=? and kind='missing' and state='pending' and issued>?",
-                    (member, version, now - s.store.limits.review_days * 86400),
-                ).fetchone():
-                    return False
-            for member, version in members:
-                db.execute(
-                    "update proposal set state='queued',decision='bulk',decided=?,version=version+1 where id=? and version=?",
-                    (now, member, version),
-                )
         record(db, row, action, now)
     log("proposal_decided", kind=row["kind"], action=action)
     return True
 
 
 def record(db, row, action, now):
-    state = {"keep": "ignored", "later": "pending", "bulk": "accepted"}.get(
-        action, "queued"
-    )
+    state = {"keep": "ignored", "later": "pending"}.get(action, "queued")
     db.execute(
         "update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=? where id=?",
         (state, now + 604800 if action == "later" else now, action, now, row["id"]),
     )
 
 
+def reserve_delivery(s, group):
+    """Publish the exact versions and their retry record before any mail I/O."""
+    now = time.time()
+    cutoff = now - s.store.limits.review_days * 86400
+    kinds = (
+        ["missing", "correction", "investigate"] if group == "statement" else [group]
+    )
+    with closing(s.store.connect()) as db, db:
+        db.execute("begin immediate")
+        previous = db.execute(
+            "select * from digest_delivery where kind=?", (group,)
+        ).fetchone()
+        if previous:
+            return dict(previous)
+        if group == "schedule":
+            db.execute(
+                """update proposal set state='expired' where state='pending' and kind='schedule'
+              and issued<=? and not exists(select 1 from review_form f, json_each(f.members) m
+              where json_extract(m.value,'$[0]')=proposal.id and json_extract(m.value,'$[1]')=proposal.version)""",
+                (cutoff,),
+            )
+        rows = db.execute(
+            """select * from proposal where state='pending' and due<=? and
+            (issued is null or (kind!='schedule' and issued<=?)) and kind in (select value from json_each(?)) order by id limit 100""",
+            (now, cutoff, json.dumps(kinds)),
+        ).fetchall()
+        if not rows:
+            return None
+        members = json.dumps(
+            [
+                [r["id"], r["version"] + int(r["issued"] is not None), r["kind"]]
+                for r in rows
+            ]
+        )
+        key = digest(group + members)
+        db.executemany(
+            "update proposal set version=?,issued=? where id=?",
+            [(version, now, i) for i, version, _ in json.loads(members)],
+        )
+        if len(rows) > 1 and group != "exception":
+            db.execute(
+                "insert into review_form(id,members,expires) values(?,?,?)",
+                (key, members, now + 86400),
+            )
+        return dict(
+            db.execute(
+                "insert into digest_delivery values(?,?,?,?) returning *",
+                (key, group, members, now),
+            ).fetchone()
+        )
+
+
 def deliver(s):
     from . import forms
 
     forms.expire(s)
-    now = time.time()
     for group, title in TITLES.items():
-        kinds = (
-            ["missing", "correction", "investigate"]
-            if group == "statement"
-            else [group]
-        )
-        rows = s.store.run(
-            """select * from proposal where state='pending' and due<=? and (issued is null or (kind!='schedule' and issued<=?)) and kind in (select value from json_each(?)) order by id limit 100""",
-            (now, now - s.store.limits.review_days * 86400, json.dumps(kinds)),
-        )
-        if not rows:
+        job = reserve_delivery(s, group)
+        if not job:
             continue
-        content = ["<p>Dry run. No changes to Actual.</p>" if not s.live else ""]
-        identity = []
-        ready = []
-        for row in rows:
-            if row["issued"]:
-                changed = s.store.run(
-                    "update proposal set version=version+1,issued=null where id=? and state='pending' and version=? returning *",
-                    (row["id"], row["version"]),
-                )
-                if not changed:
-                    continue
-                row = changed[0]
-            identity.append((row["id"], row["version"]))
-            ready.append(row)
-        if not ready:
+        key = job["id"]
+        members = json.loads(job["members"])
+        with closing(s.store.connect()) as db:
+            ready = list(forms.pending(db, job["members"]).values())
+        grouped = len(members) > 1 and group != "exception"
+        if len(ready) != len(members):
+            # A decision proves delivery even if the sender crashed before acknowledgement.
+            s.store.run("delete from digest_delivery where id=?", (key,))
             continue
-        if len(ready) > 1 and CHOICES[ready[0]["kind"]]:
-            forms.send(s, group, ready)
+        if grouped:
+            forms.send(s, group, ready, key)
         else:
+            identifier = digest(str([(i, v) for i, v, _ in members]))
+            if (
+                job["created"] <= time.time() - s.store.limits.review_days * 86400
+                and not s.reviews.sent_copy(identifier)
+            ):
+                with closing(s.store.connect()) as db, db:
+                    db.executemany(
+                        "update proposal set issued=null,version=version+1 where id=? and version=? and state='pending'",
+                        [(i, v) for i, v, _ in members],
+                    )
+                    db.execute("delete from digest_delivery where id=?", (key,))
+                continue
+            content = ["<p>Dry run. No changes to Actual.</p>" if not s.live else ""]
             for row in ready:
                 content.append(
                     "<p>" + escape(json.loads(row["payload"])["label"]) + "</p>"
@@ -144,13 +177,15 @@ def deliver(s):
                         + action
                     )
                     content.append(f'<a href="{url}">{label}</a> ')
-            s.reviews.message(digest(str(identity)), title, "".join(content))
+            s.reviews.message(identifier, title, "".join(content))
         with closing(s.store.connect()) as db, db:
-            db.executemany(
-                "update proposal set issued=?,state=case when kind='exception' then 'sent' else state end where id=? and version=? and state='pending'",
-                [(now, *item) for item in identity],
-            )
-        log("digest_sent", kind=group, count=len(identity))
+            if group == "exception":
+                db.executemany(
+                    "update proposal set state='sent' where id=? and version=? and state='pending'",
+                    [(i, v) for i, v, _ in members],
+                )
+            db.execute("delete from digest_delivery where id=?", (key,))
+        log("digest_sent", kind=group, count=len(ready))
 
 
 def apply_schedule(s, p):
@@ -160,8 +195,9 @@ def apply_schedule(s, p):
         return "existing"
     rule = schedule["date"]
     start = date.fromisoformat(rule["start"])
+    anchor = p.get("anchor", start.day)
     while start < datetime.now(ZONE).date():
-        start = advance(start, rule["frequency"], rule["interval"])
+        start = advance(start, rule["frequency"], rule["interval"], anchor)
     rule["start"] = start.isoformat()
     schedule["posts_transaction"] = False
     if not s.live:
@@ -260,6 +296,7 @@ def process(s):
         (time.time(),),
     ):
         p = json.loads(row["payload"])
+        p.setdefault("label", "Review this failed recommendation")
         try:
             result = (
                 apply_schedule(s, p)

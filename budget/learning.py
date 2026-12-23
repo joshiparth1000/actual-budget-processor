@@ -8,7 +8,7 @@ from typing import NamedTuple
 
 from .log import context, log, ref
 from .patterns import BANKS, DAY, LABEL, PROPOSAL, USD, digest, identify, learned, parse
-from .rules import norm
+from .rules import norm, shift, verified_source
 
 FIELDS = ("count", "account", "date", "amount_cents", "merchant", "bank_reference")
 THRESHOLD = {
@@ -103,6 +103,18 @@ def evidence(items, receipts):
         }:
             differences.append(f"{index}.merchant")
     return differences
+
+
+class Observation(NamedTuple):
+    key: str
+    bank: str
+    kind: str
+    rule: str | None
+    binding: str | None
+    differences: str
+    policy: str = ""
+    method: str = "model"
+    raw: str | None = None
 
 
 class Parsed(NamedTuple):
@@ -240,7 +252,7 @@ class Learner:
             message="Verified bank template",
         )
         log("pattern_direct", pattern=key, bank=bank)
-        return {"transactions": [tx], "requires_review": False}, (
+        return {"transactions": [tx], "requires_review": False}, Observation(
             key,
             bank,
             kind,
@@ -294,7 +306,7 @@ class Learner:
             differences=diff,
             transactions=len(rows),
         )
-        return (
+        return Observation(
             key,
             bank,
             kind,
@@ -317,7 +329,9 @@ class Learner:
         receipts = defaultdict(list)
         for account, dates in by_account.items():
             try:
-                history = self.api.lookup(account, min(dates), max(dates))
+                history = self.api.lookup(
+                    account, shift(min(dates), -3), shift(max(dates), 3)
+                )
             except Exception as exc:
                 log(
                     "account_reconciliation_failed",
@@ -339,8 +353,25 @@ class Learner:
             groups[row["mid"]].append(json.loads(row["payload"]))
         for mid, items in groups.items():
             with context(mail_ref=ref(mid)):
-                diff = evidence(items, receipts[mid])
-                self.store.verify_pattern(mid, diff)
+                observed = receipts[mid]
+                diff = evidence(items, observed)
+                adjustments = []
+                if diff and all(x.endswith(".date") for x in diff):
+                    for idx, posting in observed:
+                        tx = items[idx - 1]
+                        if tx["date"] != posting.get("date") and verified_source(
+                            tx, mid, posting
+                        ):
+                            adjustments.append(
+                                dict(
+                                    index=idx, source=tx["date"], posted=posting["date"]
+                                )
+                            )
+                    if len(adjustments) == len(diff):
+                        diff = []
+                    else:
+                        adjustments = []
+                self.store.verify_pattern(mid, diff, adjustments)
 
     def scout(self):
         """Inventory missed templates only. No enqueue, AI extraction or notifications."""

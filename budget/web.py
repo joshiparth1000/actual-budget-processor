@@ -37,6 +37,11 @@ def create(service, lifespan=None, wake=None):
 
     @app.get("/readyz")
     def ready():
+        if (
+            service.api.env.get("SCHEDULER_REQUIRED") == "true"
+            and service.api.env.get("SCHEDULER_ENABLED") == "false"
+        ):
+            return HTMLResponse("Scheduler disabled", 503)
         workers = getattr(app.state, "workers", None)
         if workers and (
             not workers.integrity_ok

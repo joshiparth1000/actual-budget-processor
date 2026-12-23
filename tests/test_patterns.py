@@ -159,7 +159,7 @@ def test_learning(tmp_path):
     assert Store(db.path).pattern(key)["verified"] == 10
     out, observation = learner.direct(learner.prepare(mail(11)), REFS)
     assert out["transactions"][0]["imported_id"] == "gmail:11:txn:1"
-    assert observation[-1] == "direct"
+    assert observation.method == "direct"
     for body in (
         TEXT.replace("23.45", "25.00"),
         TEXT + " hold",
@@ -182,7 +182,7 @@ def test_unknown(tmp_path):
     out = {"transactions": [transaction()]}
     learner = Learner(db, api)
     obs = learner.observe(learner.prepare(m), out)
-    assert json.loads(obs[3]) == RULE and obs[5] == "[]"
+    assert json.loads(obs.rule) == RULE and obs.differences == "[]"
     db.enqueue(m["id"])
     db.save(m, rules.prepare(m, out, REFS), obs)
     learner.observe(learner.prepare(m), out)

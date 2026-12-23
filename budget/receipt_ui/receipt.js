@@ -626,6 +626,8 @@ $("preview").onclick = () =>
       el("strong", names[r.operation]),
       formatTotals(r.lines),
     );
+    $("similarPurchase").hidden = !r.similar;
+    $("distinctPurchase").checked = false;
     $("revise").hidden = !r.previous;
     $("revision").checked = false;
     $("final").hidden = false;
@@ -638,6 +640,7 @@ $("approve").onclick = () =>
       ...proposal(),
       proof,
       revision: $("revision").checked,
+      distinct_purchase: $("distinctPurchase").checked,
     });
     end("Simulation saved. Your budget is unchanged.");
   }, "Verifying transaction…");

@@ -28,6 +28,18 @@
           }
         },
         {
+          "alert": "BudgetSchedulerDisabled",
+          "expr": "budget_processor_scheduler_enabled==0",
+          "for": "5m",
+          "labels": {
+            "service": "actual-budget-processor",
+            "severity": "critical"
+          },
+          "annotations": {
+            "summary": "Actual Budget processor \u00b7 SchedulerDisabled"
+          }
+        },
+        {
           "alert": "BudgetUnexpectedLive",
           "expr": "budget_processor_live==1",
           "for": "0m",
@@ -105,7 +117,7 @@
           "for": "10m",
           "labels": {
             "service": "actual-budget-processor",
-            "severity": "critical"
+            "severity": "warning"
           },
           "annotations": {
             "summary": "Actual Budget processor \u00b7 ModelFailures"

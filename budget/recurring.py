@@ -60,11 +60,12 @@ def overlaps(a, b):
     return None in (lo, hi, left, right) or max(lo, left) <= min(hi, right)
 
 
-def proposals(history, names, schedules, today):
+def proposals(history, names, schedules, today, *, include_anchor=False):
     groups = defaultdict(list)
     for row in history:
         if (
-            row.get("payee") in names
+            row.get("cleared") is True
+            and row.get("payee") in names
             and row.get("amount")
             and row.get("date", "") <= today.isoformat()
             and not any(
@@ -74,6 +75,9 @@ def proposals(history, names, schedules, today):
                     "error",
                     "is_child",
                     "starting_balance_flag",
+                    "transfer_id",
+                    "transfer",
+                    "parent_id",
                     "schedule",
                 )
             )
@@ -102,8 +106,9 @@ def proposals(history, names, schedules, today):
             freq, interval, start = timing
             if start < today - timedelta(days=3):
                 continue
+            anchor = round(median(date.fromisoformat(x["date"]).day for x in series))
             while start < today:
-                start = advance(start, freq, interval)
+                start = advance(start, freq, interval, anchor)
             values = [r["amount"] for r in series]
             low, high = min(values), max(values)
             key = digest(
@@ -133,7 +138,7 @@ def proposals(history, names, schedules, today):
                 ),
             )
             if not any(overlaps(proposal, s) for s in schedules):
-                yield key, proposal
+                yield (key, proposal, anchor) if include_anchor else (key, proposal)
 
 
 def anomalies(
@@ -148,7 +153,12 @@ def anomalies(
     due = date.fromisoformat(schedule["next_date"])
     recur = schedule.get("date")
     if isinstance(recur, dict) and due > today + timedelta(days=tolerance):
-        due = advance(due, recur["frequency"], -int(recur.get("interval", 1)))
+        due = advance(
+            due,
+            recur["frequency"],
+            -int(recur.get("interval", 1)),
+            date.fromisoformat(recur["start"]).day if recur.get("start") else None,
+        )
     if (
         isinstance(recur, dict)
         and recur.get("start")
@@ -229,11 +239,18 @@ def scan(s):
                     dict(label=f"{schedule['name']} · {due} · {reason}"),
                 )
         if recommend:
-            for key, p in proposals(rows, names, schedules, today):
+            for key, p, anchor in proposals(
+                rows, names, schedules, today, include_anchor=True
+            ):
                 low, high = amount_range(p)
                 label = (
                     f"{p['name']} · {account['name']} · {low / 100:,.2f}"
                     + (f" to {high / 100:,.2f}" if low != high else "")
                     + f" · starting {p['date']['start']}"
                 )
-                offer(s.store, key, "schedule", dict(label=label, schedule=p))
+                offer(
+                    s.store,
+                    key,
+                    "schedule",
+                    dict(label=label, schedule=p, anchor=anchor),
+                )

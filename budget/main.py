@@ -39,6 +39,7 @@ def make_app(env):
                 cleanup.callback(sink.close)
                 sink.setFormatter(Formatter())
                 logger = logging.getLogger("processor")
+                metrics.enabled = enabled
                 logger.addHandler(metrics)
                 cleanup.callback(logger.removeHandler, metrics)
                 logger.addHandler(sink)

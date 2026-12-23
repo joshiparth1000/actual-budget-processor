@@ -8,7 +8,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from html import unescape
 
-from .rules import norm
+from .rules import norm, protected
 
 
 def cents(value):
@@ -143,22 +143,6 @@ def matches(lines, ledger):
 def compare(lines, ledger):
     for status, _ in matches(lines, ledger):
         yield status
-
-
-def protected(tx):
-    return any(
-        tx.get(k)
-        for k in (
-            "reconciled",
-            "locked",
-            "is_parent",
-            "is_child",
-            "transfer_id",
-            "transfer",
-            "error",
-            "tombstone",
-        )
-    ) or not tx.get("id")
 
 
 def discrepancies(account, lines, ledger, complete=None, *, comparison=None):

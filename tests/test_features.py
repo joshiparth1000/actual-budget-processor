@@ -11,7 +11,7 @@ from test_processor import REFS, TX, build
 
 from budget import actions, policy, recurring, statements
 from budget.jobs import retry
-from budget.learning import field_scores
+from budget.learning import Observation, field_scores
 from budget.web import create
 from budget.work import Queue
 
@@ -21,6 +21,7 @@ TODAY = date(2026, 12, 22)
 def ledger(day, amount=-1500, **kw):
     return dict(
         date=day.isoformat(),
+        cleared=True,
         amount=amount,
         account="a",
         payee="p",
@@ -220,41 +221,12 @@ def test_weekly_bonus_does_not_widen_expected_range():
     assert plan["date"]["frequency"] == "weekly" and plan["amount"]["num2"] == 100080
 
 
-@pytest.mark.parametrize("stale", [False, True])
-def test_bulk_requires_unmodified_members(tmp_path, stale):
+def test_obsolete_batch_action_is_inert(tmp_path):
     s = build(tmp_path)
-    for key, kind, p in statements.discrepancies(
-        "a",
-        [
-            (TODAY, -100, "One", "ID1"),
-            (TODAY, -200, "Two", "ID2"),
-            (TODAY, -300, "Third", ""),
-        ],
-        [],
-    ):
-        actions.offer(s.store, key, kind, p)
-    actions.deliver(s)
-    # Simulate an already-issued legacy bulk link.
-    members = [
-        (r["id"], r["version"])
-        for r in s.store.run("select * from proposal")
-        if json.loads(r["payload"]).get("bank_id")
-    ]
-    actions.offer(s.store, "legacy", "batch", dict(members=members))
-    s.store.run(
-        "update proposal set issued=(select max(issued) from proposal) where kind='batch'"
-    )
-    batch = s.store.run("select * from proposal where kind='batch'")[0]
-    token = actions.signed(s, batch, "bulk")
-    if stale:
-        member = json.loads(batch["payload"])["members"][0][0]
-        s.store.run("update proposal set version=2 where id=?", (member,))
-    assert actions.decide(s, token, "bulk") is not stale
-    assert not actions.decide(s, token, "bulk")
-    actions.process(s)
-    assert len(s.store.run("select id from proposal where state='simulated'")) == (
-        0 if stale else 2
-    )
+    actions.offer(s.store, "legacy", "batch", dict(members=[]))
+    s.store.run("update proposal set issued=unixepoch()")
+    row = s.store.run("select * from proposal")[0]
+    assert not actions.decide(s, actions.signed(s, row, "bulk"), "bulk")
     assert not s.api.writes
 
 
@@ -308,7 +280,7 @@ def test_approval_is_never_implied(tmp_path):
 
     s = build(tmp_path)
     parsed = SimpleNamespace(key="k", kind="purchase", rows=[TX], body="purchase")
-    obs = ("k", "chase", "purchase", None, "binding", "[]")
+    obs = Observation("k", "chase", "purchase", None, "binding", "[]")
 
     def candidate():
         tx = dict(TX, state="pending", requires_review=True, review_reason="Pending")
@@ -319,6 +291,7 @@ def test_approval_is_never_implied(tmp_path):
         t = candidate()
         assert t["state"] == "pending" and t.get("remember", False) == (i == 5)
         mid = "example" + str(i)
+        t["imported_id"] = f"gmail:{mid}:txn:1"
         s.store.enqueue(mid)
         s.store.save(dict(MAIL, id=mid), [t])
         item = s.store.items(mid)[0]["id"]
@@ -364,9 +337,7 @@ def test_clear_wrapper(tmp_path):
     saved = s.api.actual
     s.api.actual = Mock(side_effect=saved)
     s.clear()
-    s.api.actual.assert_any_call(
-        "/transactions/one", "PATCH", json={"transaction": {"cleared": True}}
-    )
+    s.api.actual.assert_not_called()
 
 
 def test_model_cannot_set_review_privileges():

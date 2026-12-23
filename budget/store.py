@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS receipt_audit(id INTEGER PRIMARY KEY,target TEXT,vers
 CREATE INDEX IF NOT EXISTS receipt_target ON receipt_audit(target,id);
 CREATE TABLE IF NOT EXISTS receipt_vote(target TEXT,product TEXT,category TEXT,revision INTEGER,PRIMARY KEY(target,product));
 CREATE INDEX IF NOT EXISTS receipt_product ON receipt_vote(product,revision DESC);
+CREATE TABLE IF NOT EXISTS receipt_basket(target TEXT PRIMARY KEY,content TEXT NOT NULL,numbered INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS basket_content ON receipt_basket(content);
 CREATE TABLE IF NOT EXISTS receipt_seen(fingerprint TEXT PRIMARY KEY,target TEXT);
 CREATE INDEX IF NOT EXISTS receipt_seen_target ON receipt_seen(target);
 CREATE TABLE IF NOT EXISTS receipt_usage(month TEXT PRIMARY KEY,micros INTEGER,calls INTEGER);
@@ -26,8 +28,10 @@ CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,s
 CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
 CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS statement_file(account TEXT,hash TEXT,stamp REAL,PRIMARY KEY(account,hash));
+CREATE TABLE IF NOT EXISTS digest_delivery(id TEXT PRIMARY KEY,kind TEXT,members TEXT,created REAL);
 CREATE TABLE IF NOT EXISTS review_form(id TEXT PRIMARY KEY,members TEXT,expires REAL,session TEXT,message_id TEXT);
 CREATE TABLE IF NOT EXISTS access(hash TEXT PRIMARY KEY,purpose TEXT,item INTEGER REFERENCES item(id),created REAL,expires REAL,session TEXT UNIQUE);
+CREATE TABLE IF NOT EXISTS held_deposit(item INTEGER PRIMARY KEY REFERENCES item(id),target TEXT NOT NULL,due TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS finance_retry(item INTEGER PRIMARY KEY REFERENCES item(id),attempts INTEGER,due REAL);
 CREATE TABLE IF NOT EXISTS remember_request(item INTEGER PRIMARY KEY REFERENCES item(id),scope TEXT);
 CREATE TABLE IF NOT EXISTS exemption(scope TEXT PRIMARY KEY,stamp REAL);
@@ -113,10 +117,6 @@ class Store:
             != self.mode
         ):
             raise ValueError("Database mode mismatch")
-        db.execute("create table if not exists link_epoch(legacy integer)")
-        db.execute(
-            "insert into link_epoch select coalesce((select max(id) from notice),0) where not exists(select 1 from link_epoch)"
-        )
         if db.execute("pragma user_version").fetchone()[0] == 1:
             for row in db.execute("select fingerprint from pattern").fetchall():
                 self.refresh_pattern(db, row[0])
@@ -131,6 +131,11 @@ class Store:
             "select 1 from pragma_table_info('review_form') where name='message_id'"
         ).fetchone():
             db.execute("alter table review_form add column message_id text")
+        for name in ("raw_differences", "posting_dates"):
+            if not db.execute(
+                "select 1 from pragma_table_info('observation') where name=?", (name,)
+            ).fetchone():
+                db.execute(f"alter table observation add column {name} text")
         if not db.execute(
             "select 1 from pragma_table_info('receipt_session') where name='attempts'"
         ).fetchone():
@@ -295,7 +300,7 @@ class Store:
           and (exists(select 1 from pause p where p.item=i.id and p.until=0 and n.id<=p.through
                       and exists(select 1 from notice newer where newer.item=i.id and newer.id>p.through and newer.sent is not null)) or
                (i.mode='live' and i.state in ('verified','completed')) or
-               (i.mode='dry-run' and i.state='completed' and i.decision in ('approved','ignored') and i.decided is not null))
+               (i.mode='dry-run' and i.state='completed' and (i.outcome='duplicate' or (i.decision in ('approved','ignored') and i.decided is not null))))
           order by n.id""")
 
     def notice_clean(self, notice):
@@ -395,7 +400,7 @@ class Store:
             (now - 30 * 86400, now),
         )
 
-    def verify_pattern(self, mid, diff):
+    def verify_pattern(self, mid, diff, adjustments=()):
         with closing(self.connect()) as db, db:
             db.execute("begin immediate")
             old = db.execute(
@@ -429,6 +434,10 @@ class Store:
                     (mid,),
                 )
                 return
+            db.execute(
+                "update observation set posting_dates=? where mid=?",
+                (json.dumps(adjustments) if adjustments else None, mid),
+            )
             if old["external"] == json.dumps(diff):
                 return
             if diff:
@@ -517,21 +526,42 @@ class Store:
                 )
 
             if observation:
-                key, bank, kind, rule, binding, diff, policy, method = observation
+                key = observation.key
                 db.execute(
                     "insert into pattern(fingerprint,bank,kind,rule,first_seen) values(?,?,?,?,?) on conflict(fingerprint) do update set rule=coalesce(pattern.rule,excluded.rule)",
-                    (key, bank, kind, rule, time.time()),
+                    (
+                        key,
+                        observation.bank,
+                        observation.kind,
+                        observation.rule,
+                        time.time(),
+                    ),
                 )
                 db.execute(
-                    "insert into observation(mid,fingerprint,binding,differences,created,policy,method) values(?,?,?,?,?,?,?)",
-                    (mid, key, binding, diff, time.time(), policy, method),
+                    "insert into observation(mid,fingerprint,binding,differences,created,policy,method,raw_differences) values(?,?,?,?,?,?,?,?)",
+                    (
+                        mid,
+                        key,
+                        observation.binding,
+                        observation.differences,
+                        time.time(),
+                        observation.policy,
+                        observation.method,
+                        observation.raw,
+                    ),
                 )
                 validation = self.refresh_pattern(db, key)
         if observation:
             log("pattern_validation", **validation)
 
     def transition(
-        self, row, state: State, detail=None, outcome: Outcome | None = None
+        self,
+        row,
+        state: State,
+        detail=None,
+        outcome: Outcome | None = None,
+        *,
+        deposit_target=None,
     ):
         with closing(self.connect()) as db, db:
             if not db.execute(
@@ -545,6 +575,11 @@ class Store:
                 ),
             ).rowcount:
                 raise ValueError("Concurrent state change")
+            if deposit_target:
+                db.execute(
+                    "insert or replace into held_deposit values(?,?,?)",
+                    (row["id"], deposit_target, row["t"]["auto_clear_on"]),
+                )
             db.execute("delete from finance_retry where item=?", (row["id"],))
             if state in (State.VERIFIED, State.DONE):
                 if outcome in (Outcome.CREATED, Outcome.UPDATED, Outcome.SIMULATED):
@@ -632,7 +667,7 @@ class Store:
             current = db.execute(
                 """select n.id,n.item,i.payload from notice n join item i on i.id=n.item
               left join pause p on p.item=i.id where n.nonce=? and i.state='pending' and n.id>coalesce(p.through,0)
-              and (n.created>=? or n.id<= (select legacy from link_epoch))""",
+              and n.created>=?""",
                 (nonce, now - self.limits.review_days * 86400),
             ).fetchone()
             if not current or (

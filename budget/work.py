@@ -134,7 +134,7 @@ class Queue:
             self.put("notify")
         elif kind == "notify":
             s.notify()
-            if self.db.outstanding_notices():
+            if self.db.outstanding_notices() or (s.live and self.db.sources_to_clean()):
                 self.put("cleanup")
         elif kind == "cleanup":
             s.reviews.cleanup()

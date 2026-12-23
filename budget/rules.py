@@ -18,17 +18,35 @@ def norm(s):
     return re.sub("[^A-Z0-9]+", " ", (s or "").upper()).strip()
 
 
-def valid(t, refs):
+def canonical_id(t, mid):
+    if t.get("idempotency_source") == "bank_reference" or (
+        t.get("imported_id") or ""
+    ).startswith("bank:"):
+        reference = t.get("bank_reference")
+        if not reference or not norm(reference):
+            return ""
+        return f"bank:{t['account']}:{t['date']}:{t['amount_cents']}:{reference}"
+    return f"gmail:{mid}:txn:{t['index']}"
+
+
+def valid(t, refs, mid=None):
     try:
         if date.fromisoformat(t["date"]).isoformat() != t["date"]:
             return False
     except (ValueError, TypeError):
         return False
     return bool(
-        t["account"] in {x["id"] for x in refs["accounts"]}
+        t["account"]
+        in {
+            x["id"]
+            for x in refs["accounts"]
+            if not x.get("closed") and not x.get("tombstone") and not x.get("offbudget")
+        }
         and t["merchant"]
         and t["imported_id"]
         and type(t["amount_cents"]) is int
+        and t["amount_cents"] != 0
+        and (mid is None or t["imported_id"] == canonical_id(t, mid))
     )
 
 
@@ -130,14 +148,15 @@ def prepare(mail, output, refs):
             )
         )
         t["imported_id"] = raw["imported_id"].strip()
-        if held:
+        expected = canonical_id(t, mail["id"])
+        if t["imported_id"] != expected:
+            errors.append(f"Inconsistent import identity at {i}")
+        t["imported_id"] = expected
+        if held and (t["amount_cents"] or 0) > 0:
             t.update(import_cleared=False, auto_clear_on=future)
         elif adjust_date:
             t["date"] = day
-            if t.get("idempotency_source") == "bank_reference" and t["bank_reference"]:
-                t["imported_id"] = (
-                    f"bank:{t['account']}:{day}:{t['amount_cents']}:{t['bank_reference']}"
-                )
+            t["imported_id"] = canonical_id(t, mail["id"])
         if not valid(t, refs) or raw["index"] != i:
             errors.append(f"Invalid transaction fields or index at {i}")
         if t["imported_id"] in seen:
@@ -199,13 +218,48 @@ def same_source(notes, mid, index):
     )
 
 
-def import_conflict(t, mid, existing, approved):
-    """Allow a date discrepancy only for an approved, independently identified posting."""
-    rows = [
+def bank_id(value):
+    found = re.fullmatch(r"bank:[^:]+:\d{4}-\d\d-\d\d:-?\d+:(.+)", value or "")
+    return norm(found[1]).replace(" ", "") if found else ""
+
+
+def exact_rows(t, existing):
+    return [
         x
         for x in existing
         if x.get("imported_id") == t["imported_id"] and not x.get("tombstone")
     ]
+
+
+def verified_source(t, mid, x):
+    return bool(
+        x.get("id")
+        and x.get("account") == t["account"]
+        and x.get("amount") == t["amount_cents"]
+        and x.get("cleared") is True
+        and not any(
+            x.get(k)
+            for k in (
+                "error",
+                "tombstone",
+                "is_parent",
+                "is_child",
+                "parent_id",
+                "transfer",
+                "transfer_id",
+            )
+        )
+        and x.get("imported_id") == t["imported_id"] == f"gmail:{mid}:txn:{t['index']}"
+        and same_source(x.get("notes") or "", mid, t["index"])
+        and norm(t["merchant"])
+        and norm(t["merchant"]) == norm(x.get("imported_payee"))
+        and x.get("date") in {shift(t["date"], n) for n in range(4)}
+    )
+
+
+def import_conflict(t, mid, existing, approved):
+    """Allow a date discrepancy only for an approved, independently identified posting."""
+    rows = exact_rows(t, existing)
     if not rows:
         return False
     if len(rows) != 1:
@@ -219,54 +273,43 @@ def import_conflict(t, mid, existing, approved):
         return True
     if x.get("date") == t["date"]:
         return False
-    return not (
-        approved
-        and x.get("id")
-        and x.get("account") == t["account"]
-        and x.get("cleared") is True
-        and not x.get("is_parent")
-        and not x.get("is_child")
-        and t["imported_id"] == f"gmail:{mid}:txn:{t['index']}"
-        and same_source(x.get("notes") or "", mid, t["index"])
-        and norm(t["merchant"])
-        and norm(t["merchant"]) == norm(x.get("imported_payee"))
-        and x.get("date") in {shift(t["date"], n) for n in (1, 2, 3)}
-    )
+    return not (approved and verified_source(t, mid, x))
 
 
 def match(t, mid, existing, refs, approved):
+    if import_conflict(t, mid, existing, approved):
+        return "review", "Existing transaction has conflicting financial fields"
     names = {p["id"]: p["name"] for p in refs["payees"]}
     hits = []
     manual = False
-
-    def bank(s):
-        found = re.fullmatch(r"bank:[^:]+:\d{4}-\d\d-\d\d:-?\d+:(.+)", s)
-        return norm(found[1]).replace(" ", "") if found else ""
-
     key = t["imported_id"]
-    reference = norm(t.get("bank_reference")).replace(" ", "") or bank(key)
+    reference = norm(t.get("bank_reference")).replace(" ", "") or bank_id(key)
     for x in existing:
-        if (
-            x.get("account", t["account"]) != t["account"]
-            or x.get("amount") != t["amount_cents"]
-            or x.get("tombstone")
-            or x.get("error")
-        ):
+        if x.get("tombstone"):
             continue
         other = x.get("imported_id") or ""
         notes = x.get("notes") or ""
+        source = same_source(notes, mid, t["index"])
+        other_ref = bank_id(other)
+        same_ref = bool(reference and reference == other_ref)
+        if (
+            x.get("account", t["account"]) != t["account"]
+            or x.get("amount") != t["amount_cents"]
+            or x.get("error")
+            or not x.get("id")
+        ):
+            if source or same_ref or key == other:
+                return "review", "Existing identity has conflicting financial fields"
+            continue
         same = any(
             similar(t["merchant"], s)
             for s in (x.get("imported_payee"), names.get(x.get("payee")))
         )
         pair = {key.partition(":")[0], other.partition(":")[0]} == {"bank", "gmail"}
-        source = same_source(notes, mid, t["index"])
-        if (
-            key == other
-            or source
-            or (reference and reference == bank(other))
-            or (pair and same and x.get("date") == t["date"])
-        ):
+        weak = pair and same and x.get("date") == t["date"]
+        if (weak or source) and reference and other_ref and not same_ref:
+            return "review", "Conflicting bank references"
+        if key == other or source or same_ref or weak:
             log(
                 "duplicate_candidate",
                 actual_ref=ref(x.get("id")),
@@ -275,7 +318,7 @@ def match(t, mid, existing, refs, approved):
                 else "gmail_index"
                 if source
                 else "bank_reference"
-                if reference and reference == bank(other)
+                if same_ref
                 else "same_day_cross_alert",
             )
             hits.append(x)
@@ -334,24 +377,33 @@ def recommend(t, history, decisions):
     return f"{result} ({confidence}). {n} similar transactions, {yes} approvals, {no} denials."
 
 
+def protected(tx):
+    return any(
+        tx.get(k)
+        for k in (
+            "reconciled",
+            "locked",
+            "is_parent",
+            "is_child",
+            "parent_id",
+            "subtransactions",
+            "transfer_id",
+            "transfer",
+            "error",
+            "tombstone",
+            "starting_balance_flag",
+        )
+    ) or not tx.get("id")
+
+
 def due(x, today):
-    found = re.search(
+    marker = re.search(
         r"\bAuto clear on:\s*(\d{4}-\d\d-\d\d)\b", x.get("notes") or "", re.IGNORECASE
     )
     return bool(
-        found
-        and found[1] <= today
-        and not any(
-            x.get(k)
-            for k in (
-                "cleared",
-                "reconciled",
-                "locked",
-                "tombstone",
-                "error",
-                "is_parent",
-                "is_child",
-                "parent_id",
-            )
-        )
+        marker
+        and marker[1] <= today
+        and x.get("amount", 0) > 0
+        and not protected(x)
+        and x.get("cleared") is False
     )

@@ -355,7 +355,9 @@ def test_revision_releases_old_receipt_and_rolls_back_on_failure(service):
     preview(c, p)
     assert c.post("/receipts/approve", json=p).is_success
     old = service.store.run("select * from receipt_seen")
-    assert len(old) == 2
+    assert len(old) == 1
+    basket = service.store.run("select * from receipt_basket")
+    assert len(basket) == 1
     c = fresh(service)
     p = sample(c)
     p["draft"].update(
@@ -368,13 +370,15 @@ def test_revision_releases_old_receipt_and_rolls_back_on_failure(service):
     )
     assert c.post("/receipts/approve", json=p).status_code == 503
     assert service.store.run("select * from receipt_seen") == old
+    assert service.store.run("select * from receipt_basket") == basket
     assert len(service.store.run("select * from receipt_vote")) == 3
     service.store.run("drop trigger fail_vote")
     assert c.post("/receipts/approve", json=p).is_success
     assert len(service.store.run("select * from receipt_audit")) == 2
     assert len(service.store.run("select * from receipt_learning")) == 1
     assert len(service.store.run("select * from receipt_vote")) == 1
-    assert len(service.store.run("select * from receipt_seen")) == 1
+    assert not service.store.run("select * from receipt_seen")
+    assert len(service.store.run("select * from receipt_basket")) == 1
     service.api.existing[0]["id"] = "other"
     c = fresh(service)
     p = sample(c)
@@ -520,3 +524,27 @@ def test_upgrade_previous_receipt_session(tmp_path):
             dict(id="old", image="image", attempts=0)
         ]
         assert store.run("pragma quick_check") == [{"quick_check": "ok"}]
+
+
+def test_numbered_repeat_basket(service):
+    c = opened(service)
+    p = sample(c)
+    p["draft"]["number"] = "1"
+    preview(c, p)
+    assert c.post("/receipts/approve", json=p).is_success
+    service.api.existing[0]["id"] = "second"
+    c = fresh(service)
+    p = sample(c)
+    p["draft"]["number"] = "1"
+    assert c.post("/receipts/preview", json=p).status_code == 409
+    p["draft"]["number"] = "2"
+    assert preview(c, p)["similar"]
+    assert c.post("/receipts/approve", json=p).status_code == 409
+    assert c.post("/receipts/approve", json=dict(p, distinct_purchase=True)).is_success
+
+
+def test_disallow_inverted_discount(service):
+    c = opened(service)
+    d = sample(c)["draft"]
+    d.update(total=934, adjustments=[dict(kind="discount", cents=-300, item=1)])
+    assert c.post("/receipts/totals", json=d).status_code == 422

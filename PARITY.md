@@ -126,3 +126,7 @@ Numbers are zero-based export positions. Branches are in output order, with true
 | 105 | Check Ignored trash message | review.cleanup | 42 |
 | 106 | Check Trash approved review message | review.cleanup | 34 |
 | 107 | Check Trash ignored review message | review.cleanup | 38 |
+
+## Processor safeguards to account for during comparison
+
+Python rebuilds identifiers, rejects zero amounts and closed or off-budget accounts, and checks a three-day margin around import dates for conflicts. Automatic clearing requires a tracked deposit. A verified posting from the same Gmail source can resolve a pending review as a duplicate without recording approval. Compare original predictions separately from subsequent decisions and outcomes. Use the same observation window for both systems. A missing external observation provides no evidence of agreement.

@@ -14,8 +14,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .log import log, ref
-from .rules import ZONE
-from .statements import protected
+from .rules import ZONE, protected
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
 Cents = Annotated[int, Field(ge=-100_000_000, le=100_000_000)]
@@ -74,6 +73,7 @@ class Proposal(Record):
     confirmed: bool = False
     overlap_checked: bool = False
     revision: bool = False
+    distinct_purchase: bool = False
     fingerprint: Text = ""
     proof: Text = ""
 
@@ -124,16 +124,7 @@ def today():
 
 
 def usable(x):
-    return (
-        x.get("cleared") is True
-        and x.get("amount", 0) < 0
-        and not (
-            protected(x)
-            or x.get("starting_balance_flag")
-            or x.get("parent_id")
-            or x.get("subtransactions")
-        )
-    )
+    return x.get("cleared") is True and x.get("amount", 0) < 0 and not protected(x)
 
 
 def search(s, q, refs):
@@ -285,6 +276,10 @@ def calculate(d, cats, notes):
                 v + p for v, p in zip(values, allocate(a.cents, weights), strict=True)
             ]
     for i, v in zip(d.items, values, strict=True):
+        require(
+            i.cents * v >= 0,
+            "An adjustment reverses an item. Enter a return separately.",
+        )
         extras[i.category] += v
     require(
         paid > 0 and sum(extras.values()) == paid,
@@ -292,6 +287,10 @@ def calculate(d, cats, notes):
     )
     result = []
     for cat, value in extras.items():
+        require(
+            value >= 0 or any(i.cents < 0 for i in groups[cat]),
+            "An adjustment creates a credit without a return.",
+        )
         if not value:
             continue
         line = dict(category=cat, amount=-value)
@@ -419,16 +418,28 @@ def plan(s, p, refs, session):
         "Check repeated items across pages before proceeding.",
     )
     merchant = norm(d.merchant)
-    keys = [
-        fingerprint(
-            s,
-            "content",
-            merchant,
-            d.date,
-            d.total,
-            sorted((norm(i.name), i.cents) for i in d.items),
-        )
-    ]
+    basket = fingerprint(
+        s,
+        "content",
+        merchant,
+        d.date,
+        d.total,
+        sorted((norm(i.name), i.cents) for i in d.items),
+    )
+    numbered = bool(norm(d.number))
+    matches_sql = "select target,numbered from receipt_basket where content=? and target<>? order by target"
+    similar = s.store.run(matches_sql, (basket, t.id))
+    require(
+        not similar or (numbered and all(r["numbered"] for r in similar)),
+        "Matching basket. Both purchases need distinct receipt numbers.",
+        409,
+    )
+    # Recognize pre-upgrade content fingerprints conservatively.
+    keys = []
+    if s.store.run(
+        "select 1 from receipt_seen where fingerprint=? and target<>?", (basket, t.id)
+    ):
+        raise HTTPException(409, "This basket matches an earlier receipt.")
     if norm(d.number):
         keys.append(fingerprint(s, "number", merchant, norm(d.number)))
     if p.fingerprint:
@@ -467,6 +478,7 @@ def plan(s, p, refs, session):
     )
     summary = dict(
         operation=kind,
+        similar=bool(similar),
         lines=lines,
         previous=json.loads(previous[0]["totals"]) if previous else None,
     )
@@ -474,8 +486,9 @@ def plan(s, p, refs, session):
         s,
         "preview",
         session["id"],
-        p.model_dump(exclude={"proof", "revision"}),
+        p.model_dump(exclude={"proof", "revision", "distinct_purchase"}),
         summary,
+        similar,
         previous[0]["id"] if previous else None,
     )
     if not p.proof:
@@ -488,8 +501,20 @@ def plan(s, p, refs, session):
     require(
         not previous or p.revision, "Confirm revision of the existing simulation.", 409
     )
+    require(
+        not similar or p.distinct_purchase, "Confirm these are separate purchases.", 409
+    )
     with closing(s.store.connect()) as db, db:
         db.execute("begin immediate")
+        require(
+            [dict(r) for r in db.execute(matches_sql, (basket, t.id))] == similar,
+            "Basket matches changed. Preview again.",
+            409,
+        )
+        db.execute(
+            "insert or replace into receipt_basket values(?,?,?)",
+            (t.id, basket, numbered),
+        )
         finish(db, session["id"])
         last = db.execute(
             "select max(id) from receipt_audit where target=?", (t.id,)

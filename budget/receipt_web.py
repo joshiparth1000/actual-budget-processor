@@ -49,23 +49,11 @@ def exchange(s, token):
 
 def handle(s, op, data, auth):
     if op == "request":
-        token = access.issue(s.store, "receipt")
-        if token:
-            origin = s.api.env["PUBLIC_URL"].rstrip("/")
-            try:
-                s.reviews.message(
-                    access.digest(token),
-                    "Review a receipt",
-                    f'<p><a href="{origin}/receipts#{token}">Open receipt review</a></p><p>Open once within 15 minutes. If you did not request this, ignore this message.</p>',
-                )
-            except Exception:
-                s.store.run(
-                    "delete from access where purpose='receipt' and hash=? and expires>0",
-                    (access.digest(token),),
-                )
-                raise
-            log("receipt_access_sent")
-        return {"requested": bool(token)}
+        return {
+            "requested": access.email_link(
+                s, "receipt", "Review a receipt", "Open receipt review"
+            )
+        }
     if op == "open":
         require(isinstance(data.get("token"), str), EXPIRED, 410)
         return exchange(s, data["token"])

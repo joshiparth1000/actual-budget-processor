@@ -30,6 +30,11 @@ def generate():
             ("Oldest work (seconds)", "queue_age_seconds"),
             ("Repeated retries", "retrying"),
             ("Approval delay (seconds)", "approval_age_seconds"),
+            ("Scheduler enabled", "scheduler_enabled"),
+            ("Waiting for first successful poll", "never_polled"),
+            ("Oldest pending review (seconds)", "oldest_pending_notice_seconds"),
+            ("Held deposits awaiting clearance", "held_deposits"),
+            ("Expired schedule offers", "expired_schedules"),
             (
                 "PVC usage (%)",
                 '100*(1-kubelet_volume_stats_available_bytes{persistentvolumeclaim="actual-budget-processor"}/kubelet_volume_stats_capacity_bytes{persistentvolumeclaim="actual-budget-processor"})',
@@ -74,6 +79,7 @@ def generate():
     for name, expr, delay in [
         ("Unavailable", "absent(budget_processor_live)", "5m"),
         ("PollMissing", "time()-budget_processor_last_poll_seconds>900", "1m"),
+        ("SchedulerDisabled", "budget_processor_scheduler_enabled==0", "5m"),
         ("UnexpectedLive", "budget_processor_live==1", "0m"),
         ("ApprovalStuck", "budget_processor_approval_age_seconds>600", "1m"),
         ("ActualUnavailable", "budget_processor_actual_failure_since>0", "15m"),

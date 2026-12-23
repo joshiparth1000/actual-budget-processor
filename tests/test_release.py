@@ -11,7 +11,7 @@ from test_processor import REFS, TX, build, decision
 from budget import actions, policy, recurring, rules, statements
 from budget.access import issue
 from budget.config import Limits
-from budget.learning import compare
+from budget.learning import Observation, compare
 from budget.patterns import parse
 from budget.store import sign
 from budget.web import create
@@ -64,7 +64,11 @@ def test_hold_in_body(tmp_path):
         kind="purchase", body="Temporary hold. Amount may change.", key="k", rows=[TX]
     )
     policy.enrich(
-        s.store, parsed, ("k", "bank", "purchase", None, "binding", "[]"), [row], REFS
+        s.store,
+        parsed,
+        Observation("k", "bank", "purchase", None, "binding", "[]"),
+        [row],
+        REFS,
     )
     assert row["state"] == "pending" and row["requires_review"]
 
@@ -105,6 +109,7 @@ def test_no_unrequested_schedule_repeat(tmp_path):
     s.store.run("update proposal set issued=1")
     actions.deliver(s)
     assert len(s.api.sent) == 1
+    assert s.store.run("select state from proposal")[0]["state"] == "expired"
 
 
 def test_partial_upload_does_not_release_reviews(tmp_path):
@@ -254,7 +259,7 @@ def test_summary_dates_and_embedded_references(tmp_path):
         policy.enrich(
             s.store,
             parsed,
-            ("key", "wells", "summary", None, "binding", json.dumps(diff)),
+            Observation("key", "wells", "summary", None, "binding", json.dumps(diff)),
             rows,
             REFS,
         )
@@ -264,6 +269,8 @@ def test_summary_dates_and_embedded_references(tmp_path):
     for change in [
         dict(amount_cents=-2100),
         dict(merchant="Wrong"),
+        dict(merchant="Shop"),
+        dict(bank_reference="12345678"),
         dict(date="2026-12-20"),
         dict(bank_reference="999999999"),
         dict(imported_id="gmail:abc:txn:3"),

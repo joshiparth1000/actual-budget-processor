@@ -15,7 +15,13 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "pytest-cov", "vulture"]
+dev = [
+    "pytest",
+    "ruff",
+    "pytest-cov",
+    "vulture",
+    "httpx2>=2.18.1",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

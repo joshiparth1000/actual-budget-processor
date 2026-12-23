@@ -1,8 +1,8 @@
 """Offline migration check. No credentials, cluster access or remote side effects."""
 
+import argparse
 import json
 import sqlite3
-import sys
 from collections import Counter, defaultdict
 from contextlib import closing
 from pathlib import Path
@@ -21,23 +21,62 @@ FIELDS = (
 )
 
 
-def compare(path, baseline):
+def compare(path, baseline, *, start=None, end=None):
+    if (start is None) != (end is None) or (start is not None and start >= end):
+        raise ValueError("Supply an increasing pair of UTC Unix timestamps")
+    window = start is not None
+    bounds = (start, end) if window else ()
+    edited = 0
+    final = Counter()
+    decisions = Counter()
+    evidence = Counter()
     expected = defaultdict(list)
     for row in baseline:
+        if window:
+            if type(row.get("observed_at")) not in (int, float):
+                raise ValueError(
+                    "Windowed comparison requires observed_at in each baseline row"
+                )
+            if not start <= row["observed_at"] < end:
+                continue
         expected[row["mid"], row["index"]].append(row)
     with closing(
         sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     ) as db:
-        actual = {
-            (mid, idx): dict(
-                json.loads(payload), verdict=verdict, decision=decision, error=error
+        actual = {}
+        where = " and m.created>=? and m.created<?" if window else ""
+        query = """select i.mid,i.idx,i.payload,p.verdict,i.decision,i.error,i.outcome,o.external,
+            (select a.detail from audit a where a.item=i.id and a.event='edited' order by a.id limit 1)
+            from item i join mail m on m.mid=i.mid left join observation o on o.mid=i.mid left join prediction p on i.id=p.item where 1"""
+        for (
+            mid,
+            idx,
+            payload,
+            verdict,
+            decision,
+            error,
+            outcome,
+            external,
+            original,
+        ) in db.execute(query + where, bounds):
+            decisions[decision or "none"] += 1
+            evidence[
+                "missing"
+                if external is None
+                else "consistent"
+                if external == "[]"
+                else "differences"
+            ] += 1
+            edited += int(original is not None)
+            final[outcome or "unresolved_or_legacy"] += 1
+            actual[mid, idx] = dict(
+                json.loads(original or payload),
+                verdict=verdict,
+                decision=decision,
+                error=error,
             )
-            for mid, idx, payload, verdict, decision, error in db.execute(
-                "select mid,idx,payload,verdict,decision,error from item left join prediction on item.id=prediction.item"
-            )
-        }
         queued = db.execute(
-            "select count(*) from mail where state='queued'"
+            "select count(*) from mail m where state='queued'" + where, bounds
         ).fetchone()[0]
     counts = Counter()
     mismatches = Counter()
@@ -60,17 +99,30 @@ def compare(path, baseline):
             mismatches.update(fields)
     return {
         "outcomes": dict(counts),
+        "decisions": dict(decisions),
+        "message_evidence_by_item": dict(evidence),
+        "edited_items": edited,
+        "final_outcomes": dict(final),
         "different_fields": dict(mismatches),
         "unparsed_messages": queued,
     }
 
 
 if __name__ == "__main__":
-    with open(sys.argv[2], encoding="utf8") as source:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("database")
+    parser.add_argument("baseline")
+    parser.add_argument("--start", type=int)
+    parser.add_argument("--end", type=int)
+    args = parser.parse_args()
+    with open(args.baseline, encoding="utf8") as source:
         print(
             json.dumps(
                 compare(
-                    sys.argv[1], (json.loads(line) for line in source if line.strip())
+                    args.database,
+                    (json.loads(line) for line in source if line.strip()),
+                    start=args.start,
+                    end=args.end,
                 )
             )
         )

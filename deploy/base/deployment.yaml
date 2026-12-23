@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: actual-budget-processor
+  template:
+    metadata:
+      labels:
+        app: actual-budget-processor
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 210
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: processor
+          image: ghcr.io/joshiparth1000/actual-budget-processor:sha-2222a39174c9b1b7ec26cb5b7cdd890d3e968aa8@sha256:02e575d8b1301a91a4e49fe28c8b4fa96a63e76958c2e7288f8acc0a7970eff7
+          envFrom:
+            - secretRef:
+                name: actual-budget-processor
+          env:
+            - name: ACTUAL_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: actualbudget-api-secrets
+                  key: password
+            - name: LITELLM_URL
+              value: http://litellm.litellm.svc.cluster.local:4000/v1
+            - name: PUBLIC_URL
+              value: https://budget-review.pajos.us
+            - name: SCHEDULER_ENABLED
+              value: "false"
+            - name: RECEIPT_MODE
+              value: dry-run
+            - name: RECEIPT_LITELLM_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: actual-budget-receipt-vision
+                  key: RECEIPT_LITELLM_KEY
+            - name: MODE
+              value: dry-run
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            timeoutSeconds: 3
+            periodSeconds: 5
+            failureThreshold: 3
+            httpGet:
+              path: /readyz
+              port: http
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: actual-budget-processor
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  annotations:
+    k8s.grafana.com/scrape: "true"
+    k8s.grafana.com/metrics.path: "/metrics"
+    k8s.grafana.com/metrics.portName: "http"
+  namespace: automation
+  name: actual-budget-processor
+spec:
+  selector:
+    app: actual-budget-processor
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

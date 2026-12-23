@@ -82,7 +82,7 @@ def timeline(path, *, item=None, merchant=None, date=None, cents=None):
                         **ids,
                         timestamp=stamp(old["stamp"]),
                         action=old["event"],
-                        detail=old["detail"],
+                        detail=None if old["event"] == "edited" else old["detail"],
                     )
                 yield dict(event="no_detailed_trace", **ids)
 

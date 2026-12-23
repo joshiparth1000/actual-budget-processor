@@ -322,7 +322,12 @@ def test_policies():
     ],
 )
 def test_exclusions(flag):
-    x = {"notes": "Auto clear on: 2026-11-25"}
+    x = {
+        "id": "deposit",
+        "amount": 100,
+        "cleared": False,
+        "notes": "Auto clear on: 2026-11-25",
+    }
     assert rules.due(x, "2026-11-25") and not rules.due(x, "2026-11-24")
     assert not rules.due({**x, flag: True}, "2026-11-25")
 
@@ -459,14 +464,35 @@ def test_deposit_date():
         )
 
 
-def test_live_clear(tmp_path):
-    s = build(tmp_path, True)
-    s.api.existing = [
-        {"id": "one", "notes": "Auto clear on: 2000-01-01"},
-        {"id": "two", "notes": "Auto clear on: 2000-01-01", "reconciled": True},
-    ]
+def test_live_clear(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        Fake,
+        "read",
+        lambda self, mid: dict(MAIL, text="Mobile deposit credit date: 09/16/2026"),
+    )
+    s = build(tmp_path, True, [dict(TX, amount_cents=1500)])
+    x = s.api.existing[0]
+    assert s.store.run("select target from held_deposit")
+    original = s.api.actual
+
+    def patch(path, method="GET", json=None):
+        result = original(path, method, json)
+        if method == "PATCH":
+            assert path == "/transactions/saved" and json == {
+                "transaction": {"cleared": True}
+            }
+            x["cleared"] = True
+        return result
+
+    s.api.actual = patch
+    x["reconciled"] = True
+    s.clear()
+    assert "PATCH" not in s.api.writes
+    x["reconciled"] = False
+    s.clear()
     s.clear()
     assert s.api.writes.count("PATCH") == 1 and not s.api.sent
+    assert not s.store.run("select target from held_deposit")
 
 
 def test_http_contract():
@@ -767,7 +793,12 @@ def test_migrate_legacy(tmp_path):
         dict(state="completed", decision="approved"),
         dict(state="pending", decision=None),
     ]
-    assert s.decide(KEY, sign(KEY, "legacy", "ignored"))
+    assert not s.decide(KEY, sign(KEY, "legacy", "ignored"))
+    from budget.review import Reviews
+
+    Reviews(s, Fake(False, []), KEY).recover_notice({"id": 3})
+    current = s.notice(3)
+    assert s.decide(KEY, sign(KEY, current["nonce"], "ignored"))
     assert not s.work(False)
     with pytest.raises(ValueError):
         Store(path, "live")

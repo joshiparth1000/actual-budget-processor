@@ -39,6 +39,18 @@ def body(group):
     )
 
 
+def held_target(row, existing):
+    t = row["t"]
+    if not t.get("auto_clear_on") or t["amount_cents"] <= 0 or t.get("import_cleared"):
+        return None
+    hits = rules.exact_rows(t, existing)
+    if len(hits) == 1 and rules.same_source(
+        hits[0].get("notes") or "", row["mid"], t["index"]
+    ):
+        return hits[0]["id"]
+    return None
+
+
 class Service:
     def __init__(self, store, api, key):
         self.store = store
@@ -134,7 +146,7 @@ class Service:
                     log("pattern_fallback", error=error_name(exc))
             stage = "policy"
             rows = rules.prepare(mail, output, refs)
-            policy.enrich(self.store, parsed, observation, rows, refs)
+            observation = policy.enrich(self.store, parsed, observation, rows, refs)
             for candidate in rows:
                 if candidate["state"] != "skipped":
                     policy.category(candidate, refs, self.api, self.store.limits)
@@ -213,7 +225,7 @@ class Service:
         if approved:
             self.api.read(row["mid"])
         refs = batch.references()
-        if not rules.valid(t, refs):
+        if not rules.valid(t, refs, row["mid"]):
             self.store.reopen(
                 row, "Invalid transaction fields. Edit or deny this transaction."
             )
@@ -236,13 +248,7 @@ class Service:
                 until=rules.shift(t["date"], 3),
                 duration_ms=elapsed(start),
             )
-            if rules.import_conflict(t, row["mid"], existing, approved):
-                verdict, detail = (
-                    "review",
-                    "Existing transaction has conflicting financial fields",
-                )
-            else:
-                verdict, detail = rules.match(t, row["mid"], existing, refs, approved)
+            verdict, detail = rules.match(t, row["mid"], existing, refs, approved)
         reason = {
             "review": detail,
             "matched": "existing_match",
@@ -263,6 +269,7 @@ class Service:
                 State.VERIFIED if self.live else State.DONE,
                 "Matched existing transaction " + detail,
                 Outcome.DUPLICATE,
+                deposit_target=held_target(row, existing),
             )
         elif not self.live:
             batch.remember(row)
@@ -307,32 +314,36 @@ class Service:
                 log("import_response_failed", attempt=attempt, error=error_name(exc))
                 result = {}
             dates = [r["t"]["date"] for r in group]
-            saved = self.api.lookup(account, min(dates), max(dates))
+            saved = self.api.lookup(
+                account, rules.shift(min(dates), -3), rules.shift(max(dates), 3)
+            )
             missing = []
             for row in group:
                 t = row["t"]
-                hits = [
+                window = [
                     x
                     for x in saved
-                    if x.get("imported_id") == t["imported_id"]
-                    and x.get("account") == account
-                    and x.get("date") == t["date"]
-                    and x.get("amount") == t["amount_cents"]
-                    and not x.get("tombstone")
-                    and not x.get("error")
+                    if not x.get("date")
+                    or rules.shift(t["date"], -3)
+                    <= x["date"]
+                    <= rules.shift(t["date"], 3)
                 ]
+                hits = rules.exact_rows(t, window)
+                verdict, _ = rules.match(t, row["mid"], window, {"payees": []}, False)
                 log(
                     "verification",
                     **identity(row),
                     matches=len(hits),
                     attempt=attempt,
-                    retry=not hits and attempt < 3,
+                    retry=verdict == "import" and attempt < 3,
                 )
-                if not hits and any(
-                    x.get("imported_id") == t["imported_id"] for x in saved
+                if verdict == "import" and not hits:
+                    missing.append(row)
+                elif (
+                    verdict == "matched"
+                    and len(hits) == 1
+                    and hits[0].get("account") == account
                 ):
-                    self.store.reopen(row, "Conflicting imported transaction")
-                elif len(hits) == 1:
                     tid = hits[0]["id"]
                     kind = (
                         "created"
@@ -346,16 +357,10 @@ class Service:
                         State.VERIFIED,
                         f"Verified {kind} transaction {tid}",
                         Outcome.DUPLICATE if kind == "found" else Outcome(kind),
+                        deposit_target=held_target(row, window),
                     )
-                elif hits:
-                    if row["decision"]:
-                        self.store.reopen(row, "Multiple verification matches")
-                    else:
-                        self.store.transition(
-                            row, State.REVIEW, "Multiple verification matches"
-                        )
                 else:
-                    missing.append(row)
+                    self.store.reopen(row, "Conflicting imported transaction")
             group[:] = missing
         for row in group:
             if row["decision"]:
@@ -367,22 +372,59 @@ class Service:
 
     def clear(self):
         today = datetime.now(rules.ZONE).date().isoformat()
-        for acc in self.api.actual("/accounts"):
-            if acc.get("closed"):
-                continue
+        failures = 0
+        for row in self.store.run(
+            """select h.*,i.mid,i.payload from held_deposit h join item i on i.id=h.item
+            where h.due<=? and i.state in ('verified','completed')""",
+            (today,),
+        ):
             try:
-                for x in self.api.lookup(acc["id"], rules.shift(today, -45), today):
-                    if rules.due(x, today):
-                        if self.live:
-                            self.api.actual(
-                                "/transactions/" + segment(x["id"]),
-                                "PATCH",
-                                json={"transaction": {"cleared": True}},
-                            )
-                        log(
-                            "cleared" if self.live else "would_clear",
-                            account_ref=ref(acc["id"]),
-                            actual_ref=ref(x["id"]),
+                t = json.loads(row["payload"])
+
+                def read_target(t=t, row=row):
+                    rows = rules.exact_rows(
+                        t, self.api.lookup(t["account"], t["date"], t["date"])
+                    )
+                    if len(rows) != 1:
+                        return None
+                    x = rows[0]
+                    if (
+                        x.get("id") != row["target"]
+                        or x.get("account") != t["account"]
+                        or x.get("amount") != t["amount_cents"]
+                        or x.get("date") != t["date"]
+                        or not rules.same_source(
+                            x.get("notes") or "", row["mid"], t["index"]
                         )
-            except Exception as e:
-                log("clear_failure", account_ref=ref(acc["id"]), error=error_name(e))
+                    ):
+                        return None
+                    return x
+
+                x = read_target()
+                if not x:
+                    log("clear_blocked", item=row["item"])
+                    continue
+                if x.get("cleared") is not True:
+                    if (
+                        not rules.due(x, today)
+                        or "Auto clear on: " + row["due"] not in x["notes"]
+                    ):
+                        log("clear_blocked", item=row["item"])
+                        continue
+                    if not self.live:
+                        log("would_clear", item=row["item"])
+                        continue
+                    self.api.actual(
+                        "/transactions/" + segment(x["id"]),
+                        "PATCH",
+                        json={"transaction": {"cleared": True}},
+                    )
+                    if (read_target() or {}).get("cleared") is not True:
+                        raise ValueError("Unverified clear")
+                self.store.run("delete from held_deposit where item=?", (row["item"],))
+                log("clear_verified", item=row["item"])
+            except Exception as exc:
+                failures += 1
+                log("clear_failure", item=row["item"], error=error_name(exc))
+        if failures:
+            raise RuntimeError("Deposit verification incomplete")

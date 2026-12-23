@@ -57,6 +57,28 @@ def issue(store, purpose, item=None):
     return token
 
 
+def email_link(s, purpose, subject, label):
+    token = issue(s.store, purpose)
+    if not token:
+        return False
+    path = "receipts" if purpose == "receipt" else "access"
+    origin = s.api.env["PUBLIC_URL"].rstrip("/")
+    try:
+        s.reviews.message(
+            digest(token),
+            subject,
+            f'<p><a href="{origin}/{path}#{token}">{label}</a></p><p>Open once within 15 minutes. If you did not request this, ignore this message.</p>',
+        )
+    except Exception:
+        s.store.run(
+            "delete from access where purpose=? and hash=? and expires>0 and session is null",
+            (purpose, digest(token)),
+        )
+        raise
+    log("receipt_access_sent" if purpose == "receipt" else "upload_link_sent")
+    return True
+
+
 def check(store, session):
     result = store.run(
         """select a.*,i.payload,i.mid,i.idx from access a left join item i on i.id=a.item
@@ -101,16 +123,14 @@ def mount(app, s, wake):
         return '<h2>Statement upload</h2><form method="post"><button>Request upload link</button></form>'
 
     @app.post("/upload", response_class=HTMLResponse)
-    def request_link(request: Request):
+    async def request_link(request: Request):
         guard(request, 512)
-        token = issue(store, "upload")
-        if token:
-            s.reviews.message(
-                digest(token),
-                "Statement upload link",
-                f'<a href="{origin}/access#{token}">Upload statements</a><p>This link expires in 15 minutes. Ignore this email if you did not request it.</p>',
+        try:
+            await run_in_threadpool(
+                email_link, s, "upload", "Statement upload link", "Upload statements"
             )
-            log("upload_link_sent")
+        except Exception as exc:
+            raise HTTPException(503, "Delivery failed. Try again.") from exc
         return "Check the review mailbox. Requests are limited to one per minute and five per hour."
 
     @app.get("/access", response_class=HTMLResponse)
@@ -353,14 +373,7 @@ def mount(app, s, wake):
             user_notes=notes,
         )
         original = json.loads(row["payload"])
-        if t.get("idempotency_source") == "bank_reference" or t[
-            "imported_id"
-        ].startswith("bank:"):
-            if not t.get("bank_reference"):
-                raise ValueError
-            t["imported_id"] = (
-                f"bank:{t['account']}:{t['date']}:{t['amount_cents']}:{t['bank_reference']}"
-            )
+        t["imported_id"] = rules.canonical_id(t, row["mid"])
         refs = s.api.references()
         if (
             not rules.valid(t, refs)

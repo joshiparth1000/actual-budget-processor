@@ -13,7 +13,6 @@ from fastapi.responses import HTMLResponse
 
 from . import actions
 from .log import log
-from .patterns import digest
 from .rules import ZONE
 
 
@@ -28,13 +27,7 @@ def follow_up(group):
     return "Skipped statement items will be emailed separately."
 
 
-def send(s, group, rows):
-    members = json.dumps([[r["id"], r["version"], r["kind"]] for r in rows])
-    key = digest(group + members)
-    s.store.run(
-        "insert or ignore into review_form(id,members,expires) values(?,?,?)",
-        (key, members, time.time() + 86400),
-    )
+def send(s, group, rows, key):
     url = escape(s.api.env["PUBLIC_URL"].rstrip("/") + "/access#" + token_for(s, key))
     labels = "".join(
         "<li>" + escape(json.loads(r["payload"])["label"]) + "</li>" for r in rows
@@ -74,6 +67,15 @@ def requeue(db, members, stamp, *, unopened=False):
 
 
 def expire(s):
+    # Recovery after Gmail accepted a grouped email but the worker lost its response.
+    for row in s.store.run("""select id from review_form join digest_delivery using(id)
+        where expires<=unixepoch() and message_id is null and session is null"""):
+        sent = s.reviews.sent_copy("review_" + row["id"])
+        if sent:
+            s.store.run(
+                "update review_form set message_id=? where id=? and message_id is null",
+                (sent["id"], row["id"]),
+            )
     with closing(s.store.connect()) as db, db:
         db.execute("begin immediate")
         now = time.time()
@@ -83,6 +85,10 @@ def expire(s):
         ):
             members, session, expires = row
             requeue(db, members, expires, unopened=session is None)
+        db.execute(
+            "delete from digest_delivery where id in (select id from review_form where expires<=?)",
+            (now,),
+        )
         db.execute(
             "delete from review_form where expires<=? and (session is not null or message_id is null)",
             (now,),
@@ -137,17 +143,20 @@ def render(s, token, nonce):
         db.execute("begin immediate")
         now = time.time()
         form = db.execute(
-            """update review_form set session=?,expires=?
-            where id=? and expires>? and session is null returning members""",
-            (session_hash(s, session), now + 900, key, now),
+            "select members from review_form where id=? and expires>? and session is null",
+            (key, now),
         ).fetchone()
         if not form:
             raise HTTPException(
                 410, "This one-time link was already opened or expired."
             )
         rows = pending(db, form[0])
-    if not rows:
-        return "<h2>No decisions left on this link.</h2>"
+        if not rows:
+            raise HTTPException(409, "No items are ready on this link.")
+        db.execute(
+            "update review_form set session=?,expires=? where id=?",
+            (session_hash(s, session), now + 900, key),
+        )
     group = (
         "schedule" if next(iter(rows.values()))["kind"] == "schedule" else "statement"
     )

@@ -11,7 +11,7 @@ class Metrics(logging.Handler):
         super().__init__()
         self.guard = Lock()
         self.values = Counter(duplicate_writes_total=0, sqlite_errors_total=0)
-        self.started = time.time()
+        self.enabled = False
 
     def emit(self, record):
         try:
@@ -60,7 +60,9 @@ class Metrics(logging.Handler):
     def render(self, db):
         with self.guard:
             values = dict(self.values)
-        values.setdefault("last_poll_seconds", self.started)
+        values.setdefault("last_poll_seconds", 0)
+        values["scheduler_enabled"] = int(self.enabled)
+        values["never_polled"] = int(not values["last_poll_seconds"])
         values["live"] = int(db.mode == "live")
         for name, sql in {
             "suspended_fields": "count(*) from reliability where failures>0",
@@ -74,7 +76,10 @@ class Metrics(logging.Handler):
             "queue_age_seconds": "unixepoch()-min(created) from work",
             "retrying": "count(*) from work where attempt>=5",
             "reviews_pending": "count(*) from item where state='pending'",
-            "approval_age_seconds": "unixepoch()-min(decided) from item where mode='live' and decision='approved' and state in ('ready','failed')",
+            "approval_age_seconds": "unixepoch()-min(decided) from item where decision='approved' and state in ('ready','failed')",
+            "oldest_pending_notice_seconds": "unixepoch()-min(n.sent) from notice n join item i on i.id=n.item where n.sent is not null and n.cleaned is null and i.state='pending'",
+            "expired_schedules": "count(*) from proposal where state='expired' and kind='schedule'",
+            "held_deposits": "count(*) from held_deposit",
             "cleanup_age_seconds": "unixepoch()-min(i.decided) from item i join notice n on i.id=n.item where n.sent is not null and n.cleaned is null and i.decided is not null",
             "patterns_active": "count(*) from pattern where status='active'",
             "patterns_suspended": "count(*) from pattern where status in ('investigate','disabled')",
