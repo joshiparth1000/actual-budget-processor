@@ -155,3 +155,7 @@ Check scheduler_enabled, never_polled, approval_age_seconds, oldest_pending_noti
 Conflicting identifiers and ambiguous import results require review. Only verified held deposits tracked by the processor qualify for automatic clearing. A matching posting can resolve a pending review as a duplicate before delivery or a reminder. Earlier predictions are preserved. Schedule proposals use cleared transactions and preserve the monthly anchor. Expired single recommendations are marked expired. Grouped delivery reserves all versions before sending.
 
 Identical receipt baskets for different transactions require distinct receipt numbers and explicit confirmation. Duplicate images and duplicate receipt identifiers remain blocked. Use explicit returns for credits.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
