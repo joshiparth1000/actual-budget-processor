@@ -7,3 +7,10 @@
 **/__pycache__
 !budget/integrations/
 !budget/integrations/*.py
+!budget/receipt_ui/
+budget/receipt_ui/*
+!budget/receipt_ui/package*.json
+!budget/receipt_ui/index.html
+!budget/receipt_ui/receipt.js
+!budget/receipt_ui/receipt.css
+!budget/receipt_ui/pages.js

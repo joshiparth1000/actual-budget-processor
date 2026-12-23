@@ -54,6 +54,18 @@ Approve & Remember requires five approvals within 180 days with no relevant reje
 
 At 08:15 Phoenix time the service checks Actual schedules for missed observations, possible duplicate charges and changes in recurring amounts. Missing observations do not establish a failed payment. The first scan and Monday scans suggest weekly, biweekly or monthly schedules. Create Schedule always disables automatic posting. Ignore dismisses the proposal, and Remind Later defers it seven days. Single-item schedule emails retain direct actions and do not repeat automatically. The default grace and date tolerance are three days. The fixed increase threshold is 5% and the variable threshold is 50% after six observations. Override with `SCHEDULE_GRACE_DAYS`, `SCHEDULE_TOLERANCE_DAYS`, `FIXED_INCREASE_PERCENT` and `VARIABLE_CHANGE_PERCENT`.
 
+## Receipt splits
+
+Open `/receipts` on the review host to request a single-use link at the configured review mailbox. Open it within 15 minutes. Sessions expire after 15 minutes of inactivity or one hour in total. Approval and cancellation end the session.
+
+Select an existing cleared USD purchase or start with a receipt. Use the camera, choose up to five pages of JPEG, PNG, HEIC or PDF for one receipt, or enter items manually. Crop, mask and review each page locally. Extraction sends prepared images and visible category names through the configured proxy to OpenAI. Manual entry skips the model. Check the match, item categories, adjustments and final totals before approval. The processor rechecks the transaction and visible categories before saving.
+
+Receipt approval only simulates the split. It never creates a transaction or writes to Actual. SQLite retains approval totals, transaction references, keyed fingerprints and category learning, without receipt files or item descriptions. Learning is merchant-specific unless you explicitly enable it across merchants.
+
+Set `RECEIPT_MODE=dry-run` with the scheduler enabled to serve the page. The default is disabled. Configure `RECEIPT_LITELLM_KEY` from a separate Kubernetes Secret restricted to the `receipt-vision` alias (GPT-5.4 Mini). The proxy enforces the spending limit externally. Extraction can incur costs even in dry run. The processor only posts to `/chat/completions` under `LITELLM_URL`. It handles structured budget or quota errors and HTTP 429 without automatic retries. A 502, 503 or 504 gets one retry. Monthly call and estimated cost metrics are for monitoring only.
+
+For local browser testing, run `npm ci --omit=optional --ignore-scripts` in `budget/receipt_ui`. Docker includes the required browser assets.
+
 ## Dry run
 
 **Dry run sends real review requests, reminders, requested upload links, schedule recommendations, exceptions and statement digests.** Schedule and statement approvals are simulated. Transaction approvals re-read the alert and run the same validation and duplicate checks as live processing. Conflicts invalidate previous links and reopen review. Subjects start with [DRY RUN]. It records clicks only in dry-run.sqlite. It performs Gmail reads, OAuth refresh, LiteLLM inference and Actual reads. It also cleans up expired unopened grouped emails as described under Grouped reviews. After approval or denial it moves its own verified transaction review requests and reminders from Inbox to Trash by message ID. It checks the stored notice ID, Sent label, dry-run subject and both signed actions. Already archived messages stay archived. Failed cleanup retries on subsequent polls. It never changes source alerts, trashes threads, imports or clears transactions. Run alongside n8n only in this mode. Two review emails for one alert are possible during comparison. Only the original n8n links affect the current budget.

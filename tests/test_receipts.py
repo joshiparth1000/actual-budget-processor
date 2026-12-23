@@ -1,0 +1,334 @@
+import base64
+import io
+import json
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+from test_processor import REFS, build
+
+from budget import receipt as rc
+from budget.access import issue
+from budget.web import create
+
+
+@pytest.fixture
+def service(tmp_path):
+    s = build(tmp_path)
+    s.api.env = dict(
+        s.api.env,
+        RECEIPT_MODE="dry-run",
+        LITELLM_URL="https://models.test/v1",
+        RECEIPT_LITELLM_KEY="synthetic",
+    )
+    s.api.references = lambda: dict(
+        REFS,
+        categories=[
+            dict(id="a", name="Food"),
+            dict(id="b", name="Home"),
+            dict(id="bad", hidden=True),
+        ],
+    )
+    s.api.existing = [
+        dict(
+            id="tx",
+            account="a",
+            date=rc.today().isoformat(),
+            amount=-1234,
+            cleared=True,
+            notes="original",
+            category="b",
+            imported_payee="Shop",
+        )
+    ]
+    return s
+
+
+def client(s):
+    return TestClient(create(s), headers={"Origin": s.api.env["PUBLIC_URL"]})
+
+
+def opened(s):
+    c = client(s)
+    token = issue(s.store, "receipt")
+    r = c.post("/receipts/open", json=dict(token=token))
+    c.headers["x-receipt-session"] = r.json()["session"]
+    return c
+
+
+def sample(c):
+    r = c.post("/receipts/search", json={}).json()
+    x = r["matches"][0]
+    return dict(
+        target={k: x[k] for k in ("id", "account", "version", "date")},
+        draft=dict(
+            merchant="Shop",
+            date=x["date"],
+            total=1234,
+            items=[
+                dict(name="secretproduct", cents=1000, category="a"),
+                dict(name="Towels", cents=234, category="b"),
+            ],
+        ),
+    )
+
+
+def preview(c, p):
+    r = c.post("/receipts/preview", json=p)
+    assert r.status_code == 200, r.text
+    p["proof"] = r.json()["proof"]
+    return r.json()
+
+
+def test_access(service):
+    s = service
+    c = client(s)
+    assert "Receipt review" in c.get("/receipts").text
+    assert c.get("/receipts/receipt.js").is_success
+    assert (
+        c.post(
+            "/receipts/request", json={}, headers={"origin": "https://bad.example"}
+        ).status_code
+        == 403
+    )
+    for _ in range(2):
+        assert c.post("/receipts/request", json={}).is_success
+    assert len(s.api.sent) == 1
+    t = re.search("/receipts#([\\w-]+)", s.api.sent[0].get_content())[1]
+    assert c.post("/access", data={"token": t}).status_code == 410
+    assert (
+        c.post("/receipts/open", json={"token": issue(s.store, "upload")}).status_code
+        == 410
+    )
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(
+            pool.map(
+                lambda _: c.post("/receipts/open", json={"token": t}).status_code,
+                range(2),
+            )
+        ) == [200, 410]
+    assert c.post("/receipts/extract", json={}).status_code == 410
+    s.api.env["RECEIPT_MODE"] = "disabled"
+    assert client(s).get("/receipts").status_code == 404
+
+
+def test_timers(service, monkeypatch):
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    token = issue(service.store, "receipt")
+    now += 901
+    assert (
+        client(service).post("/receipts/open", json=dict(token=token)).status_code
+        == 410
+    )
+    c = opened(service)
+    for _ in range(4):
+        now += 850
+        assert c.post("/receipts/touch", json={}).is_success
+    now += 201
+    assert c.post("/receipts/touch", json={}).status_code == 410
+    c = opened(service)
+    now += 901
+    assert c.post("/receipts/touch", json={}).status_code == 410
+
+
+def test_dry_run(service):
+    c = opened(service)
+    p = sample(c)
+    p["notes"] = "detailed"
+    r = preview(c, p)
+    assert r["operation"] == "split" and sum(x["amount"] for x in r["lines"]) == -1234
+    assert "secretproduct" in str(r)
+    assert c.post("/receipts/approve", json=dict(p, notes="minimal")).status_code == 409
+    with ThreadPoolExecutor(2) as pool:
+        assert sorted(
+            pool.map(
+                lambda _: c.post("/receipts/approve", json=p).status_code, range(2)
+            )
+        ) == [200, 410]
+    assert not service.api.posts and not service.api.writes
+    assert service.api.existing[0]["notes"] == "original"
+    for table in (
+        "receipt_audit",
+        "receipt_seen",
+        "receipt_learning",
+        "receipt_session",
+    ):
+        assert "secretproduct" not in str(service.store.run("select * from " + table))
+    service.store.run("update access set created=0")
+    c = opened(service)
+    p = sample(c)
+    assert preview(c, p)["previous"]
+    assert c.post("/receipts/approve", json=p).status_code == 409
+    assert c.post("/receipts/approve", json=dict(p, revision=True)).is_success
+    service.store.run("update access set created=0")
+    c = opened(service)
+    service.api.existing[0]["id"] = "other"
+    assert c.post("/receipts/preview", json=sample(c)).status_code == 409
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        dict(amount=1),
+        dict(cleared=False),
+        dict(is_parent=True),
+        dict(reconciled=True),
+        dict(locked=True),
+        dict(transfer_id="x"),
+        dict(parent_id="tx"),
+        dict(tombstone=True),
+        dict(error=True),
+        dict(starting_balance_flag=True),
+    ],
+)
+def test_protected(service, fields):
+    c = opened(service)
+    p = sample(c)
+    preview(c, p)
+    service.api.existing[0].update(fields)
+    assert c.post("/receipts/search", json={}).json()["matches"] == []
+    assert c.post("/receipts/approve", json=p).status_code == 409
+    assert not service.store.run("select * from receipt_audit")
+
+
+def test_refuse_changed(service):
+    c = opened(service)
+    p = sample(c)
+    p["draft"]["total"] = 1233
+    assert c.post("/receipts/preview", json=p).status_code == 422
+    p["draft"]["total"] = 1234
+    preview(c, p)
+    service.api.existing[0]["notes"] = "changed"
+    assert c.post("/receipts/approve", json=p).status_code == 409
+    assert c.post("/receipts/cancel", json={}).is_success
+    assert c.post("/receipts/search", json={}).status_code == 410
+
+
+def test_allocation(service):
+    c = opened(service)
+    p = sample(c)
+    d = p["draft"]
+    d["items"][0]["taxable"] = False
+    d.update(
+        total=1334,
+        adjustments=[
+            dict(kind="discount", item=0, cents=-20),
+            dict(kind="tax", cents=120),
+            dict(kind="payment", category="a", cents=-100),
+        ],
+    )
+    assert c.post("/receipts/preview", json=p).status_code == 422
+    p["confirmed"] = True
+    r = preview(c, p)
+    assert {x["category"]: x["amount"] for x in r["lines"]} == dict(a=-880, b=-354)
+    assert rc.allocate(-2, [1, 1, 1]) == [-1, -1, 0]
+
+
+@pytest.mark.parametrize(
+    "category,notes,expected",
+    [
+        ("b", "minimal", "confirm"),
+        ("b", "summary", "notes"),
+        ("a", "detailed", "recategorize"),
+    ],
+)
+def test_single(service, category, notes, expected):
+    c = opened(service)
+    p = sample(c)
+    p["notes"] = notes
+    for item in p["draft"]["items"]:
+        item["category"] = category
+    assert preview(c, p)["operation"] == expected
+
+
+def page(color):
+    b = io.BytesIO()
+    Image.new("RGB", (100, 100), color).save(
+        b, "JPEG", comment=b"private", exif=b"Exif\x00\x00private-exif"
+    )
+    return base64.b64encode(b.getvalue()).decode()
+
+
+@pytest.mark.parametrize(
+    "code,reason,status",
+    [
+        (429, "budget_exceeded", 422),
+        (422, "budget_exceeded", 422),
+        (429, "rate_limit", 429),
+        (200, "ok", 200),
+    ],
+)
+def test_vision(service, code, reason, status):
+    c = opened(service)
+    calls = []
+
+    def respond(req):
+        calls.append(req.url.path)
+        assert req.headers["authorization"] == "Bearer synthetic"
+        body = json.loads(req.content)
+        assert body["model"] == "receipt-vision" and not body["store"]
+        pages = body["messages"][0]["content"][1:]
+        assert len(pages) == 2
+        assert b"private" not in base64.b64decode(
+            pages[0]["image_url"]["url"].split(",")[1]
+        )
+        if code != 200:
+            return httpx.Response(code, json=dict(error=dict(type=reason)))
+        items = [
+            dict(name="Milk", cents=100, confidence="high", category="1", page=1),
+            dict(name="Milk", cents=100, category="2", page=2),
+        ]
+        return httpx.Response(
+            200,
+            json=dict(
+                usage=dict(prompt_tokens=100, completion_tokens=20),
+                choices=[dict(message=dict(content=json.dumps(dict(items=items))))],
+            ),
+        )
+
+    service.api.http = httpx.Client(transport=httpx.MockTransport(respond))
+    assert c.post("/receipts/extract", json={"pages": ["invalid"]}).status_code == 422
+    payload = dict(pages=[page("red"), page("blue")])
+    r = c.post("/receipts/extract", json=payload)
+    assert r.status_code == status, r.text
+    assert calls == ["/v1/chat/completions"]
+    if status == 200:
+        data = r.json()
+        assert data["overlap"] == [1]
+        assert [i["category"] for i in data["draft"]["items"]] == ["a", ""]
+        p = sample(c)
+        p["fingerprint"] = data["fingerprint"]
+        preview(c, p)
+        assert c.post("/receipts/approve", json=p).is_success
+        service.store.run("update access set created=0")
+        assert (
+            opened(service).post("/receipts/extract", json=payload).json()["duplicate"]
+            == "tx"
+        )
+        assert len(calls) == 1
+    elif reason == "budget_exceeded":
+        assert "budget" in r.text
+    else:
+        assert "limited" in r.text
+
+
+def test_local_totals_and_learning_revisions(service):
+    c = opened(service)
+    draft = sample(c)["draft"]
+    service.api.references = lambda: pytest.fail("totals fetched Actual")
+    assert len(c.post("/receipts/totals", json=draft).json()["lines"]) == 2
+    d = rc.Draft.model_validate(draft)
+    with service.store.connect() as db:
+        rc.learn(db, service, d)
+        rc.learn(db, service, d, revision=True)
+    assert {
+        r["streak"] for r in service.store.run("select streak from receipt_learning")
+    } == {1}
+    d.items[0].category = ""
+    rc.suggest(service, d, {"a", "b"})
+    assert d.items[0].category == "a"

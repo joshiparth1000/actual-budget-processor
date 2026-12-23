@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Receipt review · Actual Budget</title>
+    <link rel="stylesheet" href="/receipts/receipt.css" />
+    <script type="module" src="/receipts/receipt.js"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <span
+          ><svg
+            width="24"
+            height="28"
+            viewBox="0 0 24 28"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            aria-hidden="true"
+          >
+            <path d="M3 25V3h18v22l-4-3-5 3-5-3zM7 8h10M7 13h10M7 18h5" />
+          </svg>
+          Actual Budget</span
+        ><small>Dry run</small>
+      </header>
+      <div id="intro">
+        <h1>Review a receipt</h1>
+        <p>
+          Match a receipt to one cleared purchase and check how it splits across
+          categories. Your budget stays unchanged.
+        </p>
+        <section>
+          <h2>Open a private session</h2>
+          <p>
+            Get a single-use link in your review inbox. Open it within 15
+            minutes.
+          </p>
+          <button id="request" class="primary">Email me a link</button>
+        </section>
+      </div>
+      <div id="status" role="status" aria-live="polite"></div>
+      <div id="workspace" hidden>
+        <nav>
+          <span id="clock"></span><button id="extend">Stay active</button
+          ><button id="cancel">Cancel</button>
+        </nav>
+        <h1>Split a purchase</h1>
+        <p>
+          Simulate a split without changing Actual. Start with a receipt or
+          <a href="#match">select a transaction</a>.
+        </p>
+        <section>
+          <h2>Receipt pages</h2>
+          <p>
+            One receipt, up to five pages. Photos and PDFs stay here until you
+            send the prepared images.
+          </p>
+          <input
+            hidden
+            type="file"
+            accept="image/*"
+            capture="environment"
+            id="camera"
+          />
+          <input
+            hidden
+            type="file"
+            multiple
+            accept="image/jpeg,image/png,image/heic,image/heif,application/pdf,.heic,.heif"
+            id="files"
+          />
+          <div class="row">
+            <button id="photo">Take photo</button
+            ><button id="browse">Choose files</button>
+          </div>
+          <div id="pages"></div>
+          <div id="send" hidden>
+            <h3>Check the preview</h3>
+            <p>
+              Remove sensitive details. Only the prepared pages shown above and
+              your category names go to OpenAI through LiteLLM. The processor
+              keeps no original files.
+            </p>
+            <label class="check"
+              ><input type="checkbox" id="consent" /> I reviewed all pages and
+              want to send them for extraction.</label
+            >
+            <button id="extract" class="primary">
+              Extract items with GPT-5.4 Mini
+            </button>
+          </div>
+          <button id="manual">Enter items manually</button>
+        </section>
+        <section id="match">
+          <h2>Match a transaction</h2>
+          <div id="selected"></div>
+          <details id="filters" open>
+            <summary>Search cleared purchases</summary>
+            <div class="grid">
+              <label>Merchant<input id="query" /></label
+              ><label
+                >Amount ($)<input id="amount" inputmode="decimal"
+              /></label>
+              <label>Date<input type="date" id="when" /></label
+              ><label>Account<select id="account"></select></label>
+            </div>
+            <button id="search">Search last year</button>
+          </details>
+          <div id="matches"></div>
+        </section>
+        <section id="editor" hidden>
+          <h2>Check the receipt</h2>
+          <div class="grid">
+            <label>Merchant<input id="merchant" maxlength="160" /></label
+            ><label>Purchase date<input type="date" id="date" /></label>
+            <label
+              >Receipt total ($)<input id="total" inputmode="decimal" /></label
+            ><label
+              >Receipt number (optional)<input id="number" maxlength="160"
+            /></label>
+          </div>
+          <p id="warning"></p>
+          <h3>Items</h3>
+          <p>
+            Use negative amounts for returns. Check highlighted suggestions.
+            Choose a category for each unresolved item.
+          </p>
+          <div id="items"></div>
+          <div class="row">
+            <button id="add">Add item</button
+            ><button id="learn">Use learned categories</button>
+          </div>
+          <h3>Adjustments</h3>
+          <p>
+            Enter discounts and other payments as negative amounts. Use other
+            payment for a gift card. The receipt total includes tax, fees and
+            tips before other payments.
+          </p>
+          <div id="adjustments"></div>
+          <button id="adjust">Add adjustment</button>
+          <div id="difference"></div>
+          <label class="check" id="verify"
+            ><input type="checkbox" id="confirmed" /> I verified all adjustments
+            and allocations.</label
+          >
+          <h3>Notes</h3>
+          <select id="notes" aria-label="Note detail">
+            <option value="minimal">Minimal · no item details</option>
+            <option value="summary">Summary · product names</option>
+            <option value="detailed">Detailed · names and amounts</option>
+          </select>
+          <p>Notes are previewed only. Existing notes stay unchanged.</p>
+          <div id="balance"></div>
+          <button id="preview" class="primary">Review category totals</button>
+        </section>
+        <section id="final" hidden>
+          <h2>Review simulation</h2>
+          <div id="summary"></div>
+          <label class="check" id="revise"
+            ><input type="checkbox" id="revision" /> Replace the prior
+            simulation for this purchase.</label
+          >
+          <p>
+            Approval saves category totals and learns your choices. No changes
+            will be made in Actual.
+          </p>
+          <button id="approve" class="primary">Approve simulation</button
+          ><button id="reject">Reject and discard</button>
+        </section>
+      </div>
+    </main>
+  </body>
+</html>

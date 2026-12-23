@@ -47,7 +47,11 @@ def issue(store, purpose, item=None):
                 item,
                 now,
                 now
-                + (900 if purpose == "upload" else store.limits.review_days * 86400),
+                + (
+                    900
+                    if purpose in ("upload", "receipt")
+                    else store.limits.review_days * 86400
+                ),
             ),
         )
     return token
@@ -132,7 +136,7 @@ def mount(app, s, wake):
         refs = (
             s.api.references()
             if store.run(
-                "select 1 from access where hash=? and session is null and expires>?",
+                "select 1 from access where hash=? and purpose in ('upload','edit') and session is null and expires>?",
                 (digest(token), now),
             )
             else None
@@ -142,7 +146,7 @@ def mount(app, s, wake):
         session = secrets.token_urlsafe(32)
         now = time.time()
         store.run(
-            "update access set session=?,expires=? where hash=? and session is null and expires>?",
+            "update access set session=?,expires=? where hash=? and purpose in ('upload','edit') and session is null and expires>?",
             (digest(session), now + 900, digest(token), now),
         )
         row = check(store, session)

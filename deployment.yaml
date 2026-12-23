@@ -42,6 +42,13 @@ spec:
               value: https://budget-review.pajos.us
             - name: SCHEDULER_ENABLED
               value: "false"
+            - name: RECEIPT_MODE
+              value: dry-run
+            - name: RECEIPT_LITELLM_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: actual-budget-receipt-vision
+                  key: RECEIPT_LITELLM_KEY
             - name: MODE
               value: dry-run
           ports:

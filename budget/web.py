@@ -7,7 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import actions
+from . import actions, receipt_web
 from .access import mount
 from .metrics import metrics
 from .store import DEFER
@@ -76,6 +76,11 @@ def create(service, lifespan=None, wake=None):
                 "Content-Security-Policy": f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; form-action 'self'; frame-ancestors 'none'",
             }
         )
+        if request.url.path == "/receipts" or request.url.path.startswith("/receipts/"):
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; worker-src 'self'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self' blob:; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"
+            )
+            response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     @app.get("/webhook/activebudget-review-confirm", response_class=HTMLResponse)
@@ -145,4 +150,6 @@ def create(service, lifespan=None, wake=None):
 
     if service.api.env.get("SCHEDULER_ENABLED", "true") == "true":
         mount(app, service, wake)
+        if service.api.env.get("RECEIPT_MODE") == "dry-run":
+            receipt_web.mount(app, service)
     return app

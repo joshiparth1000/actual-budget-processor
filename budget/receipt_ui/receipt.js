@@ -1,0 +1,621 @@
+import { capture } from "./pages.js";
+const $ = (id) => document.getElementById(id);
+function el(tag, text = "", className = "") {
+  return Object.assign(document.createElement(tag), {
+    textContent: text,
+    className,
+  });
+}
+function button(text, fn) {
+  return Object.assign(el("button", text), { onclick: fn });
+}
+function label(name, input) {
+  const l = el("label", name);
+  l.append(input);
+  return l;
+}
+function select(values, value, change) {
+  const node = el("select");
+  for (const [key, name] of Object.entries(values))
+    node.add(new Option(name, key));
+  node.value = value;
+  node.onchange = () => change(node.value);
+  return node;
+}
+const dollars = (cents) => (cents / 100).toFixed(2);
+const money = (cents) =>
+  new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
+    cents / 100,
+  );
+function cents(raw) {
+  const text = raw.trim();
+  if (!text) return 0;
+  if (!/^-?\d{1,7}(\.\d{0,2})?$/.test(text)) return NaN;
+  return Math.round(Number(text) * 100);
+}
+let session = "",
+  expires = 0,
+  started = 0,
+  busy = false,
+  selected = null,
+  cats = {},
+  accounts = {},
+  draft = null,
+  image = "",
+  proof = "",
+  timer;
+const status = (text) => {
+  $("status").textContent = text;
+};
+$("status").onclick = () => status("");
+async function request(op, data = {}) {
+  const response = await fetch("/receipts/" + op, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Receipt-Session": session,
+    },
+    body: JSON.stringify(data),
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+  });
+  const result = await response.json();
+  if (response.status === 410) {
+    end("Session expired. Request another link.");
+    throw Error(result.detail);
+  }
+  if (!response.ok) throw Error(result.detail || "Request failed.");
+  if (result.expires) expires = result.expires * 1000;
+  return result;
+}
+function end(message) {
+  session = "";
+  clearInterval(timer);
+  sessionStorage.setItem("receiptStatus", message);
+  location.replace("/receipts?done");
+}
+async function run(action, message = "Working…") {
+  if (busy) return;
+  busy = true;
+  status(message);
+  $("workspace").inert = true;
+  try {
+    await action();
+    if ($("status").textContent === message) status("");
+  } catch (e) {
+    status(e.message || "Please try again.");
+  } finally {
+    busy = false;
+    $("workspace").inert = false;
+  }
+}
+function clock() {
+  const left = Math.ceil((expires - Date.now()) / 1000);
+  if (left <= 0) {
+    end("Session expired. Temporary data was discarded.");
+    return;
+  }
+  $("clock").textContent =
+    Math.floor(left / 60) +
+    "m " +
+    String(left % 60).padStart(2, "0") +
+    "s left";
+  $("clock").className = left <= 120 ? "bad" : "";
+  if (left <= 120 && !$("status").textContent)
+    status(
+      "Session ending soon. Save or stay active. Maximum session length is one hour.",
+    );
+  $("extend").disabled = Date.now() - started > 45 * 60000;
+}
+let touched = 0;
+function activity() {
+  if (session && !busy && Date.now() - touched > 30000) {
+    touched = Date.now();
+    request("touch").catch(() => status("Could not extend this session."));
+  }
+}
+for (const event of ["input", "pointerdown", "keydown"])
+  document.addEventListener(event, activity);
+$("extend").onclick = () => run(() => request("touch"));
+$("request").onclick = () =>
+  run(async () => {
+    await request("request");
+    $("request").disabled = true;
+    status("Check your review inbox. Please allow a minute for delivery.");
+  });
+function cancel() {
+  run(async () => {
+    await request("cancel");
+    end("Review discarded. Your budget is unchanged.");
+  });
+}
+$("cancel").onclick = $("reject").onclick = cancel;
+function invalidate() {
+  proof = "";
+  $("final").hidden = true;
+  $("revision").checked = false;
+}
+const pages = capture($, el, button, run, () => {
+  image = "";
+  invalidate();
+});
+function options(values, empty) {
+  return { "": empty, ...values };
+}
+function choose(x) {
+  selected = x;
+  invalidate();
+  $("selected").textContent = x
+    ? [x.merchant, money(x.amount), x.date, x.accountName, x.category].join(
+        " · ",
+      )
+    : "";
+  for (const b of $("matches").children)
+    b.setAttribute("aria-pressed", String(b.dataset.id === x?.id));
+  $("filters").open = !x;
+  if (draft) balance();
+}
+async function search(automatic = false) {
+  const data = automatic
+    ? {
+        merchant: draft.merchant,
+        date: draft.date,
+        amount: draft.total,
+        account: $("account").value,
+        automatic: true,
+      }
+    : {
+        merchant: $("query").value,
+        amount: cents($("amount").value),
+        date: $("when").value,
+        account: $("account").value,
+      };
+  if (!Number.isInteger(data.amount))
+    throw Error("Enter an amount with up to two decimals.");
+  const r = await request("search", data);
+  accounts = r.accounts;
+  cats = r.categories;
+  const aid = $("account").value;
+  $("account").replaceChildren(
+    new Option("All accounts", ""),
+    ...Object.entries(accounts).map(([k, v]) => new Option(v, k)),
+  );
+  $("account").value = aid;
+  const box = $("matches");
+  box.replaceChildren();
+  for (const x of r.matches) {
+    const b = button(
+      x.merchant +
+        " · " +
+        money(x.amount) +
+        "\n" +
+        x.accountName +
+        " · " +
+        x.date,
+      () => {
+        choose(x);
+        if (draft) $("editor").scrollIntoView();
+      },
+    );
+    b.dataset.id = x.id;
+    box.append(b);
+  }
+  if (!r.matches.length)
+    box.append(
+      el(
+        "p",
+        "No eligible cleared purchases. Check the date, amount and merchant.",
+      ),
+    );
+  const first = r.matches[0];
+  choose(
+    automatic &&
+      first?.exact &&
+      first.score >= 80 &&
+      (!r.matches[1] || first.score - r.matches[1].score >= 10)
+      ? first
+      : null,
+  );
+  if (draft) render();
+}
+$("search").onclick = () => run(() => search());
+function blank() {
+  return {
+    name: "",
+    cents: 0,
+    category: "",
+    taxable: null,
+    confidence: "low",
+    page: 1,
+    universal: false,
+  };
+}
+function edit(data) {
+  draft = data;
+  for (const id of ["merchant", "date", "number"]) $(id).value = draft[id];
+  $("total").value = draft.total ? dollars(draft.total) : "";
+  $("editor").hidden = false;
+  render();
+}
+$("manual").onclick = () => {
+  if (draft && !confirm("Discard current item edits?")) return;
+  image = "";
+  $("warning").textContent = "";
+  edit({
+    merchant: selected?.merchant || "",
+    date: selected?.date || "",
+    number: "",
+    currency: "USD",
+    total: selected?.amount || 0,
+    items: [blank()],
+    adjustments: [],
+  });
+  $("editor").scrollIntoView();
+};
+function formatTotals(lines) {
+  const box = el("div", "", "totals");
+  for (const line of lines) {
+    const row = el("div", "", "pair");
+    row.append(
+      el("span", cats[line.category] || "Unknown category"),
+      el("strong", money(-line.amount)),
+    );
+    box.append(row);
+    if (line.notes) box.append(el("p", line.notes));
+  }
+  return box;
+}
+$("extract").onclick = () =>
+  run(async () => {
+    if (!$("consent").checked)
+      throw Error("Review the prepared pages and confirm before sending.");
+    if (draft && !confirm("Replace current edits with a new extraction?"))
+      return;
+    const payload = { pages: pages() };
+    let r = await request("extract", payload);
+    if (r.duplicate) {
+      $("selected").replaceChildren(
+        el("strong", "Previously reviewed"),
+        formatTotals(r.previous),
+      );
+      $("match").scrollIntoView();
+      if (selected?.id !== r.duplicate)
+        throw Error("Choose the original transaction to revise this receipt.");
+      if (
+        !confirm(
+          "This receipt was already processed. Re-extract to revise the simulation?",
+        )
+      )
+        return;
+      r = await request("extract", { ...payload, revise: r.duplicate });
+      choose(selected);
+    }
+    image = r.fingerprint;
+    $("warning").textContent = r.overlap.length
+      ? "Check possible overlapping items at rows " +
+        r.overlap.map((n) => n + 1).join(", ") +
+        ". Remove duplicates before approval."
+      : "";
+    edit(r.draft);
+    if (!selected) await search(true);
+    $("match").scrollIntoView();
+  }, "Reading receipt pages…");
+function field(value, change, amount = false) {
+  const x = el("input");
+  x.maxLength = 160;
+  if (amount) {
+    x.inputMode = "decimal";
+    x.value = value ? dollars(value) : "";
+  } else x.value = value;
+  x.oninput = () => {
+    change(amount ? cents(x.value) : x.value);
+    balance();
+  };
+  return x;
+}
+const kinds = {
+  discount: "Discount",
+  tax: "Sales tax",
+  tip: "Tip",
+  fee: "Fee",
+  membership: "Membership",
+  payment: "Other payment",
+  other: "Other adjustment",
+};
+function render() {
+  $("items").replaceChildren();
+  draft.items.forEach((i, n) => {
+    const box = el("div", "", "entry"),
+      grid = el("div", "", "grid");
+    grid.append(
+      label(
+        "Item " + (n + 1),
+        field(i.name, (v) => {
+          i.name = v;
+        }),
+      ),
+      label(
+        "Amount ($)",
+        field(i.cents, (v) => (i.cents = v), true),
+      ),
+    );
+    const category = label(
+      i.category
+        ? i.confidence === "medium"
+          ? "Check suggestion"
+          : "Category"
+        : "Select category",
+      select(options(cats, "Choose…"), i.category, (v) => {
+        i.category = v;
+        i.confidence = v ? "high" : "low";
+        render();
+      }),
+    );
+    if (i.confidence !== "high") category.className = "checkme";
+    grid.append(
+      category,
+      label(
+        "Taxable",
+        select(
+          { "": "Unknown", yes: "Yes", no: "No" },
+          i.taxable === null ? "" : i.taxable ? "yes" : "no",
+          (v) => {
+            i.taxable = v ? v === "yes" : null;
+            balance();
+          },
+        ),
+      ),
+    );
+    const check = el("input");
+    check.type = "checkbox";
+    check.checked = i.universal;
+    check.onchange = () => {
+      i.universal = check.checked;
+      balance();
+    };
+    box.append(
+      grid,
+      label("Learn across merchants ", check),
+      button("Remove item", () => {
+        draft.items.splice(n, 1);
+        for (const a of draft.adjustments) {
+          if (a.item === n) a.item = null;
+          else if (a.item > n) a.item--;
+        }
+        render();
+      }),
+    );
+    $("items").append(box);
+  });
+  $("adjustments").replaceChildren();
+  draft.adjustments.forEach((a, n) => {
+    const box = el("div", "", "entry"),
+      grid = el("div", "", "grid");
+    grid.append(
+      label(
+        "Adjustment",
+        select(kinds, a.kind, (v) => {
+          a.kind = v;
+          balance();
+        }),
+      ),
+      label(
+        "Amount ($)",
+        field(a.cents, (v) => (a.cents = v), true),
+      ),
+    );
+    const choices = { "": "Proportional" };
+    draft.items.forEach(
+      (i, k) => (choices["i" + k] = "Item " + (k + 1) + " · " + i.name),
+    );
+    for (const [k, v] of Object.entries(cats))
+      choices["c" + k] = "Category · " + v;
+    box.append(
+      grid,
+      label(
+        "Allocate to",
+        select(
+          choices,
+          a.category ? "c" + a.category : a.item === null ? "" : "i" + a.item,
+          (v) => {
+            a.category = v.startsWith("c") ? v.slice(1) : "";
+            a.item = v.startsWith("i") ? Number(v.slice(1)) : null;
+            balance();
+          },
+        ),
+      ),
+      button("Remove adjustment", () => {
+        draft.adjustments.splice(n, 1);
+        render();
+      }),
+    );
+    $("adjustments").append(box);
+  });
+  balance();
+}
+$("add").onclick = () => {
+  draft.items.push(blank());
+  render();
+  $("items").lastChild.querySelector("input").focus();
+};
+$("adjust").onclick = () => {
+  draft.adjustments.push({ kind: "tax", cents: 0, item: null, category: "" });
+  render();
+};
+$("learn").onclick = () =>
+  run(async () => {
+    const result = await request("suggest", draft);
+    for (const [n, i] of draft.items.entries())
+      if (!i.category) draft.items[n] = result.items[n];
+    render();
+  });
+for (const id of ["merchant", "number", "date", "total"])
+  $(id).oninput = () => {
+    draft[id] = id === "total" ? cents($(id).value) : $(id).value;
+    balance();
+  };
+$("notes").onchange = () => balance();
+let delay,
+  sequence = 0;
+function balance(reset = true) {
+  invalidate();
+  clearTimeout(delay);
+  sequence++;
+  if (reset) $("confirmed").checked = false;
+  $("verify").hidden = !draft.adjustments.length;
+  const missing = draft.items.filter(
+    (i) => !cats[i.category] || !i.name.trim() || !i.cents,
+  ).length;
+  const total = [...draft.items, ...draft.adjustments].reduce(
+    (v, i) => v + i.cents,
+    0,
+  );
+  const paid =
+    draft.total +
+    draft.adjustments
+      .filter((a) => a.kind === "payment")
+      .reduce((v, a) => v + a.cents, 0);
+  const amount = selected?.amount;
+  const gap = amount - paid;
+  const box = $("difference");
+  box.textContent = Number.isFinite(total)
+    ? "Allocated " +
+      money(total) +
+      " · " +
+      (selected
+        ? "Posted " + money(amount) + " · Difference " + money(amount - total)
+        : "Select a transaction") +
+      (total !== paid ? " · Receipt difference " + money(paid - total) : "") +
+      " · " +
+      missing +
+      " incomplete items"
+    : "Check amounts.";
+  if (
+    selected &&
+    gap > 0 &&
+    gap <= draft.total * 0.35 &&
+    total === paid &&
+    !draft.adjustments.some((a) => a.kind === "tip") &&
+    draft.items.some((i) =>
+      /restaurant|dining|cafe|takeout/i.test(cats[i.category]),
+    )
+  ) {
+    box.append(
+      button("Add possible tip " + money(gap), () => {
+        draft.adjustments.push({
+          kind: "tip",
+          item: null,
+          category: draft.items.find((i) =>
+            /restaurant|dining|cafe|takeout/i.test(cats[i.category]),
+          ).category,
+          cents: gap,
+        });
+        draft.total += gap;
+        $("total").value = dollars(draft.total);
+        render();
+      }),
+    );
+  }
+  $("preview").disabled =
+    !selected ||
+    !!missing ||
+    !draft.items.length ||
+    total !== amount ||
+    total !== paid ||
+    !draft.date ||
+    !draft.merchant ||
+    (!!draft.adjustments.length && !$("confirmed").checked);
+  $("balance").replaceChildren();
+  if (
+    !missing &&
+    draft.items.length &&
+    total === paid &&
+    draft.date &&
+    draft.merchant
+  ) {
+    const current = sequence;
+    delay = setTimeout(async () => {
+      try {
+        const r = await request("totals", draft);
+        if (sequence === current)
+          $("balance").replaceChildren(formatTotals(r.lines));
+      } catch (e) {
+        if (sequence === current) $("balance").textContent = e.message;
+      }
+    }, 600);
+  }
+}
+$("confirmed").onchange = () => balance(false);
+function proposal() {
+  const { account, id, date, version } = selected;
+  return {
+    target: { account, id, date, version },
+    draft,
+    notes: $("notes").value,
+    confirmed: $("confirmed").checked,
+    fingerprint: image,
+  };
+}
+$("preview").onclick = () =>
+  run(async () => {
+    clearTimeout(delay);
+    const r = await request("preview", proposal());
+    proof = r.proof;
+    const names = {
+      split: "Split by category",
+      recategorize: "Change category",
+      notes: "Update notes only",
+      confirm: "Confirm category · no change",
+    };
+    $("summary").replaceChildren(el("p", $("selected").textContent));
+    if (r.previous)
+      $("summary").append(
+        el("strong", "Previous simulation"),
+        formatTotals(r.previous),
+      );
+    $("summary").append(
+      el("strong", names[r.operation]),
+      formatTotals(r.lines),
+    );
+    $("revise").hidden = !r.previous;
+    $("revision").checked = false;
+    $("final").hidden = false;
+    $("final").scrollIntoView();
+  });
+$("approve").onclick = () =>
+  run(async () => {
+    if (!proof) throw Error("Review the latest proposal first.");
+    await request("approve", {
+      ...proposal(),
+      proof,
+      revision: $("revision").checked,
+    });
+    end("Simulation saved. Your budget is unchanged.");
+  }, "Verifying transaction…");
+const token = location.hash.slice(1);
+history.replaceState(null, "", "/receipts");
+const message = sessionStorage.getItem("receiptStatus");
+sessionStorage.removeItem("receiptStatus");
+if (message) status(message);
+if (token)
+  run(async () => {
+    const opened = await request("open", { token });
+    session = opened.session;
+    started = Date.now();
+    touched = started;
+    $("intro").hidden = true;
+    $("workspace").hidden = false;
+    timer = setInterval(clock, 1000);
+    clock();
+    await search();
+  }, "Loading eligible purchases…");
+window.addEventListener("pagehide", () => {
+  if (session) {
+    $("workspace").replaceChildren();
+    session = "";
+  }
+});
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) location.reload();
+});

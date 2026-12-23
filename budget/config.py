@@ -38,6 +38,8 @@ class Config:
 
 
 def validate(env):
+    if env.get("RECEIPT_MODE", "disabled") not in ("disabled", "dry-run"):
+        raise ValueError("Receipt writes are disabled")
     mode = env.get("MODE", "dry-run")
     if mode not in ("live", "dry-run"):
         raise ValueError("Invalid MODE")

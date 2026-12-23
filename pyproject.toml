@@ -11,6 +11,7 @@ dependencies = [
     "apscheduler>=3.10,<4",
     "tzdata",
     "python-multipart>=0.0.37",
+    "pillow>=12",
 ]
 
 [dependency-groups]

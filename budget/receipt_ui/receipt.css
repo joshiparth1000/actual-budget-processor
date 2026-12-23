@@ -1,0 +1,271 @@
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+:root {
+  font:
+    16px/1.5 system-ui,
+    sans-serif;
+  color: #203536;
+  background: #f3f5f2;
+  accent-color: #006e60;
+}
+main {
+  max-width: 740px;
+  margin: auto;
+  padding: 0 16px 80px;
+}
+header,
+nav,
+.pair,
+header span,
+.row,
+.check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+header,
+nav,
+.pair {
+  justify-content: space-between;
+}
+header {
+  padding: 24px 0;
+  border-bottom: 1px solid #cad8d3;
+  font-weight: 730;
+  letter-spacing: -0.03em;
+}
+header svg,
+a {
+  color: #006e60;
+}
+small {
+  font-size: 0.8rem;
+  letter-spacing: 0.02em;
+  color: #764b08;
+  background: #ffe9b9;
+  border-radius: 30px;
+  padding: 5px 12px;
+}
+h1 {
+  font-size: clamp(1.85rem, 6vw, 2.5rem);
+  line-height: 1.1;
+  margin: 32px 0 12px;
+  letter-spacing: -0.045em;
+}
+h2,
+h3 {
+  margin: 0 0 10px;
+  letter-spacing: -0.025em;
+}
+h2 {
+  font-size: 1.3rem;
+}
+h3 {
+  margin-top: 22px;
+  font-size: 1.08rem;
+}
+p {
+  color: #536464;
+  margin: 8px 0 16px;
+}
+section {
+  padding: clamp(15px, 4vw, 26px);
+  background: white;
+  border: 1px solid #d6e0dd;
+  border-radius: 18px;
+  margin: 18px 0;
+  box-shadow: 0 2px 5px #22343405;
+  scroll-margin-top: 100px;
+}
+input,
+button,
+select {
+  font: inherit;
+  color: inherit;
+  max-width: 100%;
+  width: 100%;
+  padding: 10px;
+  border: 1px solid #b9c9c5;
+  border-radius: 9px;
+  min-height: 44px;
+  background: #fff;
+}
+button {
+  font-weight: 620;
+  cursor: pointer;
+  background: #f5faf8;
+  color: #075b51;
+  margin: 5px 0;
+}
+button:hover {
+  background: #e7f1ed;
+}
+button.primary {
+  background: #006e60;
+  color: white;
+  border-color: #006e60;
+  padding: 13px;
+}
+button:disabled {
+  opacity: 0.48;
+  cursor: default;
+}
+button.primary:hover {
+  background: #00584d;
+}
+summary {
+  font-weight: 630;
+  cursor: pointer;
+  padding: 8px 0;
+}
+label {
+  display: block;
+  font-weight: 550;
+  font-size: 0.88rem;
+  min-width: 0;
+}
+label input,
+label select {
+  font-size: 1rem;
+  font-weight: 400;
+  margin-top: 4px;
+}
+input[type="checkbox"] {
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  flex-shrink: 0;
+}
+.check {
+  margin: 10px 0;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+nav {
+  position: sticky;
+  top: 0;
+  background: #f3f5f2;
+  z-index: 2;
+  font-size: 0.86rem;
+}
+nav button {
+  width: auto;
+  padding: 5px 10px;
+}
+nav span {
+  margin-right: auto;
+}
+#status:not(:empty) {
+  position: sticky;
+  top: 0;
+  background: #fff1cb;
+  padding: 14px;
+  border-radius: 10px;
+  z-index: 4;
+  box-shadow: 0 4px 12px #0001;
+  cursor: pointer;
+}
+#selected:not(:empty),
+#balance,
+#difference,
+.totals {
+  padding: 14px;
+  border-radius: 10px;
+  background: #e7f6ef;
+  margin: 14px 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+#warning,
+.bad {
+  color: #904700;
+}
+#warning:empty {
+  display: none;
+}
+.checkme select {
+  border: 2px solid #cd842e;
+}
+.entry,
+.page {
+  border-top: 1px solid #cad8d3;
+  padding: 12px 0;
+  margin: 10px 0;
+}
+.entry .grid {
+  grid-template-columns: minmax(0, 2fr) minmax(105px, 1fr);
+}
+.entry button,
+.page button {
+  font-size: 0.88rem;
+  width: auto;
+  padding: 8px 12px;
+}
+.row {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.row button {
+  flex: 1 1 auto;
+  width: auto;
+}
+canvas {
+  display: block;
+  width: 100%;
+  max-width: 440px;
+  margin: 8px auto;
+  outline: 1px solid #cbd5cb;
+}
+canvas.draw {
+  touch-action: none;
+  cursor: crosshair;
+}
+#matches {
+  max-height: 355px;
+  overflow: auto;
+}
+#matches button {
+  text-align: left;
+  font-weight: 500;
+}
+#matches button[aria-pressed="true"] {
+  background: #ddf4ed;
+  border-color: #006e60;
+}
+.pair {
+  border-bottom: 1px solid #cad8d3;
+  padding: 7px 0;
+}
+.pair strong {
+  white-space: nowrap;
+}
+:focus-visible {
+  outline: 3px solid #149a8a;
+  outline-offset: 2px;
+}
+@media (max-width: 440px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+  .entry .grid {
+    gap: 7px;
+  }
+  .row {
+    gap: 4px;
+  }
+  .entry button,
+  .page button {
+    padding: 6px 9px;
+  }
+  nav {
+    font-size: 0.78rem;
+  }
+}

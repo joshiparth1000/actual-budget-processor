@@ -31,6 +31,9 @@ spec:
             path: /access
           - <<: *confirm
             path: /access/submit
+          - <<: *confirm
+            path: /receipts
+            pathType: Prefix
     # Preserve previously issued links for clients without the Actual service worker.
     - host: budget.pajos.us
       http:

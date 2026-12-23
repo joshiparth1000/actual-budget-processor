@@ -13,6 +13,12 @@ from .models import Cleanup, Decision, Outcome, State, Transaction
 from .rules import ZONE, norm
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS receipt_session(id TEXT PRIMARY KEY,started REAL,expires REAL,image TEXT);
+CREATE TABLE IF NOT EXISTS receipt_audit(id INTEGER PRIMARY KEY,target TEXT,version TEXT,merchant TEXT,account TEXT,totals TEXT,stamp REAL,operation TEXT);
+CREATE INDEX IF NOT EXISTS receipt_target ON receipt_audit(target,id);
+CREATE TABLE IF NOT EXISTS receipt_seen(fingerprint TEXT PRIMARY KEY,target TEXT);
+CREATE TABLE IF NOT EXISTS receipt_usage(month TEXT PRIMARY KEY,micros INTEGER,calls INTEGER);
+CREATE TABLE IF NOT EXISTS receipt_learning(product TEXT PRIMARY KEY,category TEXT,streak INTEGER);
 CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,state TEXT DEFAULT 'pending',version INTEGER DEFAULT 1,due REAL DEFAULT 0,issued REAL,decision TEXT,decided REAL,attempts INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
 CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);

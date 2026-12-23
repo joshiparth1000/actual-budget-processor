@@ -1,0 +1,500 @@
+"""Receipt decisions. Only normalized fingerprints and category totals survive approval."""
+
+import hmac
+import json
+import re
+import time
+from collections import defaultdict
+from contextlib import closing
+from datetime import date, datetime, timedelta
+from difflib import SequenceMatcher
+from typing import Annotated, Literal
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from .log import log, ref
+from .rules import ZONE
+from .statements import protected
+
+Text = Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
+Cents = Annotated[int, Field(ge=-100_000_000, le=100_000_000)]
+
+
+class Record(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+
+class Item(Record):
+    name: Text
+    cents: Cents
+    category: Text = ""
+    taxable: bool | None = None
+    confidence: Literal["high", "medium", "low"] = "low"
+    page: int = Field(default=1, ge=1, le=5)
+    universal: bool = False
+
+
+class Adjustment(Record):
+    kind: Literal["discount", "tax", "tip", "fee", "membership", "payment", "other"]
+    cents: Cents
+    category: Text = ""
+    item: int | None = Field(default=None, ge=0, lt=100)
+
+
+class Draft(Record):
+    merchant: Text = ""
+    date: Text = ""
+    number: Text = ""
+    total: Cents = 0
+    currency: Text = "USD"
+    items: list[Item] = Field(default_factory=list, max_length=100)
+    adjustments: list[Adjustment] = Field(default_factory=list, max_length=30)
+
+
+class Search(Record):
+    merchant: Text = ""
+    date: Text = ""
+    account: Text = ""
+    amount: Cents = 0
+    automatic: bool = False
+
+
+class Target(Record):
+    id: Text
+    account: Text
+    date: Text
+    version: Text
+
+
+class Proposal(Record):
+    target: Target
+    draft: Draft
+    notes: Literal["minimal", "summary", "detailed"] = "minimal"
+    confirmed: bool = False
+    revision: bool = False
+    fingerprint: Text = ""
+    proof: Text = ""
+
+
+def fingerprint(s, *parts):
+    return hmac.digest(
+        s.key,
+        json.dumps(
+            ["receipts-v1", *parts], sort_keys=True, ensure_ascii=False
+        ).encode(),
+        "sha256",
+    ).hex()
+
+
+def norm(value):
+    return " ".join(re.findall(r"\w+", (value or "").casefold()))
+
+
+def require(test, message, status=422):
+    if not test:
+        raise HTTPException(status, message)
+
+
+def references(s):
+    refs = s.api.references()
+    return {
+        k: {
+            a["id"]: a.get("name") or a["id"]
+            for a in refs[k]
+            if not (
+                a.get("hidden")
+                or a.get("closed")
+                or a.get("offbudget")
+                or a.get("is_income")
+                or a.get("transfer_acct")
+            )
+        }
+        for k in ("accounts", "categories", "payees")
+    }
+
+
+def today():
+    return datetime.now(ZONE).date()
+
+
+def usable(x):
+    return (
+        x.get("cleared") is True
+        and x.get("amount", 0) < 0
+        and not (
+            protected(x)
+            or x.get("starting_balance_flag")
+            or x.get("parent_id")
+            or x.get("subtransactions")
+        )
+    )
+
+
+def search(s, q, refs):
+    end = today()
+    start = end - timedelta(days=365)
+    when = date.fromisoformat(q.date) if q.date else None
+    if when:
+        delta = timedelta(days=7 if q.automatic else 0)
+        start, end = max(start, when - delta), min(end, when + delta)
+    elif not q.merchant and not q.amount:
+        start = end - timedelta(days=30)
+    if start > end:
+        return []
+    merchant = norm(q.merchant)
+    history = (
+        {
+            x["account"]
+            for x in s.store.run(
+                "select distinct account from receipt_audit where merchant=?",
+                (fingerprint(s, "merchant", merchant),),
+            )
+        }
+        if merchant
+        else set()
+    )
+    candidates = []
+    for aid, label in refs["accounts"].items():
+        if not q.automatic and q.account and aid != q.account:
+            continue
+        for x in s.api.lookup(aid, start.isoformat(), end.isoformat()):
+            if (
+                not usable(x)
+                or x.get("account") != aid
+                or not start.isoformat() <= x["date"] <= end.isoformat()
+            ):
+                continue
+            amount = -x["amount"]
+            name = (
+                refs["payees"].get(x.get("payee"))
+                or x.get("imported_payee")
+                or "Unknown"
+            )
+            names = [norm(name), norm(x.get("imported_payee"))]
+            similarity = (
+                max(
+                    (1 if merchant in n else SequenceMatcher(None, merchant, n).ratio())
+                    for n in names
+                )
+                if merchant
+                else 0
+            )
+            exact = amount == q.amount
+            if q.automatic:
+                if not exact and similarity < 0.55:
+                    continue
+            elif (q.amount and not exact) or (merchant and similarity < 1):
+                continue
+            distance = abs((date.fromisoformat(x["date"]) - when).days) if when else 8
+            score = round(
+                40 * exact
+                + 25 * similarity
+                + 20 * max(0, 1 - distance / 8)
+                + 10 * (aid == q.account)
+                + 5 * (aid in history)
+            )
+            candidates.append(
+                dict(
+                    id=x["id"],
+                    account=aid,
+                    accountName=label,
+                    merchant=name,
+                    amount=amount,
+                    date=x["date"],
+                    category=refs["categories"].get(x.get("category"), "Uncategorized"),
+                    version=fingerprint(s, "target", x),
+                    score=score,
+                    exact=exact,
+                )
+            )
+    return sorted(
+        candidates,
+        key=lambda a: (a["score"] if q.automatic else 0, a["date"]),
+        reverse=True,
+    )[:60]
+
+
+def allocate(amount, weights):
+    """Largest remainder, stable in receipt order, including negative discounts."""
+    total = sum(weights)
+    require(total > 0, "Choose a category for this adjustment.")
+    parts = [divmod(abs(amount) * w, total) for w in weights]
+    extra = abs(amount) - sum(n for n, _ in parts)
+    winners = set(sorted(range(len(parts)), key=lambda i: -parts[i][1])[:extra])
+    return [
+        (n + (i in winners)) * (-1 if amount < 0 else 1)
+        for i, (n, _) in enumerate(parts)
+    ]
+
+
+def calculate(d, cats, notes):
+    require(d.currency.upper() == "USD", "Only USD receipts are supported.")
+    require(
+        d.items and d.merchant and d.date and d.total > 0,
+        "Enter the merchant, date, total and items.",
+    )
+    date.fromisoformat(d.date)
+    values = []
+    groups = defaultdict(list)
+    extras = defaultdict(int)
+    paid = d.total
+    for i in d.items:
+        require(
+            norm(i.name) and i.category in cats and i.cents,
+            "Check item amounts, descriptions and categories.",
+        )
+        values.append(i.cents)
+        groups[i.category].append(i)
+    for a in sorted(d.adjustments, key=lambda a: a.kind != "discount"):
+        require(
+            a.cents and not (a.category and a.item is not None),
+            "Choose one allocation per adjustment.",
+        )
+        if a.kind in ("payment", "discount"):
+            require(a.cents < 0, "Discounts and other payments must be negative.")
+        if a.kind == "payment":
+            paid += a.cents
+        if a.item is not None:
+            require(a.item < len(values), "Choose an existing item.")
+            values[a.item] += a.cents
+        elif a.category:
+            require(a.category in cats, "Choose a visible category.")
+            extras[a.category] += a.cents
+        else:
+            require(
+                a.kind not in ("membership", "other"),
+                "Choose a category for fees or corrections.",
+            )
+            weights = [
+                max(0, v) if a.kind != "tax" or d.items[n].taxable is not False else 0
+                for n, v in enumerate(values)
+            ]
+            values = [
+                v + p for v, p in zip(values, allocate(a.cents, weights), strict=True)
+            ]
+    for i, v in zip(d.items, values, strict=True):
+        extras[i.category] += v
+    require(
+        paid > 0 and sum(extras.values()) == paid,
+        "Items and adjustments must balance to the receipt total.",
+    )
+    result = []
+    for cat, value in extras.items():
+        if not value:
+            continue
+        line = dict(category=cat, amount=-value)
+        if notes != "minimal":
+            line["notes"] = ", ".join(
+                i.name + (f" ({i.cents / 100:.2f})" if notes == "detailed" else "")
+                for i in groups[cat]
+            )
+        result.append(line)
+    return result, paid
+
+
+def product(s, merchant, name):
+    return fingerprint(s, "product", norm(merchant), norm(name))
+
+
+def suggest(s, d, cats):
+    keys = {
+        product(s, merchant, i.name) for merchant in (d.merchant, "") for i in d.items
+    }
+    known = {
+        r["product"]: r
+        for r in s.store.run(
+            "select * from receipt_learning where product in (select value from json_each(?))",
+            (json.dumps(sorted(keys)),),
+        )
+    }
+    seen = {}
+    warnings = []
+    for n, i in enumerate(d.items):
+        k = (norm(i.name), i.cents)
+        if k in seen and seen[k] != i.page:
+            warnings.append(n)
+        seen[k] = i.page
+        if i.category not in cats or i.confidence == "low":
+            i.category = ""
+            i.confidence = "low"
+        for merchant in (d.merchant, ""):
+            record = known.get(product(s, merchant, i.name))
+            if record and record["category"] in cats:
+                i.category = record["category"]
+                i.confidence = "high" if record["streak"] >= 3 else "medium"
+                break
+    return warnings
+
+
+def learn(db, s, d, revision=False):
+    votes = defaultdict(set)
+    for i in d.items:
+        votes[product(s, d.merchant, i.name)].add(i.category)
+        if i.universal:
+            votes[product(s, "", i.name)].add(i.category)
+    for key, cats in votes.items():
+        if len(cats) > 1:
+            db.execute("delete from receipt_learning where product=?", (key,))
+            continue
+        db.execute(
+            """insert into receipt_learning values(?,?,1) on conflict(product) do update set
+            streak=case when category<>excluded.category then 1 when ? then streak else streak+1 end,category=excluded.category""",
+            (key, next(iter(cats)), revision),
+        )
+
+
+def plan(s, p, refs, session):
+    d, t = p.draft, p.target
+    require(t.account in refs["accounts"], "Select an open budget account.")
+    when = date.fromisoformat(t.date)
+    require(
+        0 <= (today() - when).days <= 365, "Select a transaction within the last year."
+    )
+    matches = [
+        x
+        for x in s.api.lookup(t.account, t.date, t.date)
+        if x.get("id") == t.id
+        and x.get("account") == t.account
+        and x.get("date") == t.date
+    ]
+    require(
+        len(matches) == 1 and usable(matches[0]),
+        "Transaction missing, uncleared, protected or already split.",
+        409,
+    )
+    x = matches[0]
+    require(
+        fingerprint(s, "target", x) == t.version,
+        "Transaction changed. Search again.",
+        409,
+    )
+    lines, paid = calculate(d, refs["categories"], p.notes)
+    require(
+        paid == -x["amount"],
+        "The amount must match the posted charge. Explain any difference first.",
+    )
+    require(
+        not d.adjustments or p.confirmed, "Confirm the adjustments before proceeding."
+    )
+    merchant = norm(d.merchant)
+    keys = [
+        fingerprint(
+            s,
+            "content",
+            merchant,
+            d.date,
+            d.total,
+            sorted((norm(i.name), i.cents) for i in d.items),
+        )
+    ]
+    if norm(d.number):
+        keys.append(fingerprint(s, "number", merchant, norm(d.number)))
+    if p.fingerprint:
+        require(
+            session["image"] == p.fingerprint,
+            "Receipt image changed. Process the pages again.",
+            409,
+        )
+        keys.append(p.fingerprint)
+    previous = s.store.run(
+        "select * from receipt_audit where target=? order by id desc limit 1", (t.id,)
+    )
+    for key in keys:
+        require(
+            not s.store.run(
+                "select 1 from receipt_seen where fingerprint=? and target<>?",
+                (key, t.id),
+            ),
+            "Receipt matches a previous transaction. Verify the source.",
+            409,
+        )
+    if previous:
+        require(
+            previous[0]["version"] == t.version,
+            "Previously reviewed transaction changed. Revision blocked.",
+            409,
+        )
+    kind = (
+        "split"
+        if len(lines) > 1
+        else "recategorize"
+        if x.get("category") != lines[0]["category"]
+        else "notes"
+        if p.notes != "minimal"
+        else "confirm"
+    )
+    summary = dict(
+        operation=kind,
+        lines=lines,
+        previous=json.loads(previous[0]["totals"]) if previous else None,
+    )
+    proof = fingerprint(
+        s,
+        "preview",
+        session["id"],
+        p.model_dump(exclude={"proof", "revision"}),
+        summary,
+        previous[0]["id"] if previous else None,
+    )
+    if not p.proof:
+        return dict(**summary, proof=proof)
+    require(
+        p.proof.isascii() and hmac.compare_digest(proof, p.proof),
+        "Preview changed. Review it again.",
+        409,
+    )
+    require(
+        not previous or p.revision, "Confirm revision of the existing simulation.", 409
+    )
+    with closing(s.store.connect()) as db, db:
+        db.execute("begin immediate")
+        finish(db, session["id"])
+        last = db.execute(
+            "select max(id) from receipt_audit where target=?", (t.id,)
+        ).fetchone()[0]
+        require(
+            last == (previous[0]["id"] if previous else None),
+            "Review changed. Preview again.",
+            409,
+        )
+        for key in keys:
+            db.execute("insert or ignore into receipt_seen values(?,?)", (key, t.id))
+            require(
+                db.execute(
+                    "select target from receipt_seen where fingerprint=?", (key,)
+                ).fetchone()[0]
+                == t.id,
+                "Receipt already used.",
+                409,
+            )
+        learn(db, s, d, revision=bool(previous))
+        totals = json.dumps([{k: r[k] for k in ("category", "amount")} for r in lines])
+        db.execute(
+            "insert into receipt_audit(target,version,merchant,account,totals,stamp,operation) values(?,?,?,?,?,?,?)",
+            (
+                t.id,
+                t.version,
+                fingerprint(s, "merchant", merchant),
+                t.account,
+                totals,
+                time.time(),
+                kind,
+            ),
+        )
+    log(
+        "receipt_simulated", target_ref=ref(t.id), operation=kind, categories=len(lines)
+    )
+    return {"saved": True}
+
+
+def finish(db, sid):
+    now = time.time()
+    require(
+        db.execute(
+            "delete from receipt_session where id=? and expires>? and started+3600>?",
+            (sid, now, now),
+        ).rowcount,
+        "Session expired.",
+        410,
+    )
