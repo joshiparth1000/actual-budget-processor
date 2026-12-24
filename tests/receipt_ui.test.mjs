@@ -78,6 +78,10 @@ globalThis.fetch = async (url) => {
       : {
           fingerprint: "fp",
           overlap: [1],
+          learning: [
+            { enabled: true, reason: "Recognizable product name." },
+            { enabled: false, reason: "This store only." },
+          ],
           draft: {
             merchant: "Shop",
             total: 1234,
@@ -126,6 +130,16 @@ test("interrupted mask blocks extraction and page changes clear draft and select
   await extract();
   assert.equal(calls, 1);
   assert.equal($("editor").hidden, false);
+  const first = $("items").children[0];
+  const scope = first.children[2].children[0];
+  assert.equal(scope.checked, true);
+  assert.equal($("items").children[1].children[2].children[0].checked, false);
+  assert.match(first.children[3].textContent, /Suggested on/);
+  scope.checked = false;
+  scope.onchange();
+  $("notes").onchange();
+  assert.equal(scope.checked, false);
+  assert.match(first.children[3].textContent, /Your choice/);
   assert.equal($("preview").disabled, true);
   assert.match($("blockers").children[1].textContent, /repeated items/);
   $("overlapChecked").checked = true;

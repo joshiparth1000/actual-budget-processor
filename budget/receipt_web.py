@@ -80,6 +80,7 @@ def handle(s, op, data, auth):
             draft, cats, "minimal", draft=True
         )
         result["overlap"] = receipt.overlaps(draft.items)
+        result["learning"] = receipt.learning_choices(s, draft)
         return result
     if op not in {"search", "extract", "suggest", "preview", "approve"}:
         raise HTTPException(404)

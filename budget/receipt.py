@@ -326,6 +326,57 @@ def overlaps(items):
     return warnings
 
 
+# Match complete, normalized product names. A familiar substring in a store
+# code or a bundle is not a reliable indication of a transferable category.
+COMMON_PRODUCT = re.compile(
+    r"(?:(?:ORGANIC|FRESH|WHOLE|SKIM|UNSALTED|SALTED|LARGE|BROWN|WHITE|PLAIN|"
+    r"GREEK|GROUND|LIQUID|LACTOSE FREE|ALMOND|OAT|SOY|SLICED|FROZEN|DRIED) )*"
+    r"(?:MILK|EGGS?|BREAD|BUTTER|CHEESE|YOGURT|RICE|PASTA|FLOUR|SUGAR|SALT|"
+    r"COFFEE|TEA|OLIVE OIL|BANANAS?|APPLES?|ORANGES?|POTATOES|TOMATOES|"
+    r"CARROTS|ONIONS|SPINACH|LETTUCE|BROCCOLI|CHICKEN BREAST|BEEF|SALMON|"
+    r"TOOTHPASTE|TOOTHBRUSH|SHAMPOO|CONDITIONER|HAND SOAP|DISH SOAP|"
+    r"LAUNDRY DETERGENT|PAPER TOWELS|TOILET PAPER|TRASH BAGS|DIAPERS|DOG FOOD|CAT FOOD)"
+)
+
+
+def learning_choices(s, d):
+    """Read-only defaults for the form. Only the final checkbox affects learn()."""
+    keys = [(product(s, d.merchant, i.name), product(s, "", i.name)) for i in d.items]
+    history = defaultdict(set)
+    revisions = defaultdict(set)
+    for row in s.store.run(
+        "select product,category,revision from receipt_vote where product in (select value from json_each(?))",
+        (json.dumps(sorted({key for pair in keys for key in pair})),),
+    ):
+        history[row["product"]].add(row["category"])
+        revisions[row["product"]].add(row["revision"])
+    choices = defaultdict(set)
+    for item, (_, shared) in zip(d.items, keys, strict=True):
+        choices[shared].add(item.category)
+    result = []
+    for item, (local, shared) in zip(d.items, keys, strict=True):
+        name = norm(item.name)
+        enabled = False
+        if not norm(d.merchant) or not name or not item.category:
+            reason = "Enter the merchant, item and category first."
+        elif item.cents <= 0:
+            reason = "Keep returns specific to this store."
+        elif len(choices[shared] | history[shared] | history[local]) > 1:
+            reason = "Category choices differ for this name."
+        elif revisions[local] and max(revisions[local]) not in revisions[shared]:
+            reason = "Previously learned for this store only."
+        elif history[shared]:
+            enabled = True
+            reason = "Previously shared with this category."
+        elif COMMON_PRODUCT.fullmatch(name.upper()):
+            enabled = True
+            reason = "Recognizable product name."
+        else:
+            reason = "This name may be specific to this store."
+        result.append(dict(enabled=enabled, reason=reason))
+    return result
+
+
 def suggest(s, d, cats):
     merchants = (d.merchant, "") if norm(d.merchant) else ("",)
     products = [tuple(product(s, m, i.name) for m in merchants) for i in d.items]

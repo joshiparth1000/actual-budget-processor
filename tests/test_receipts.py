@@ -596,3 +596,51 @@ def test_recalculate_before_matching_total(service):
     result = c.post("/receipts/totals", json=d).json()
     assert [x["total"] for x in result["breakdown"]] == [500, 601]
     assert c.post("/receipts/preview", json=dict(p, confirmed=True)).status_code == 422
+
+
+def test_learning_defaults_and_merchant_override(service):
+    c = opened(service)
+    d = sample(c)["draft"]
+    d["items"][0]["name"] = "Organic Milk"
+    d["items"][1]["name"] = "SKU-233"
+
+    def choices():
+        r = c.post("/receipts/totals", json=d)
+        assert r.is_success
+        return [x["enabled"] for x in r.json()["learning"]]
+
+    assert choices() == [True, False]
+    assert not service.store.run("select * from receipt_vote")
+    d["items"][1]["universal"] = True
+    with service.store.connect() as db:
+        rc.learn(db, service, rc.Draft.model_validate(d), "one", 1)
+    assert choices() == [False, True]
+    d["merchant"] = "Elsewhere"
+    assert choices() == [True, True]
+    d["items"][1]["category"] = "a"
+    assert choices() == [True, False]
+    d["items"][1].update(category="b", universal=False)
+    with service.store.connect() as db:
+        rc.learn(db, service, rc.Draft.model_validate(d), "two", 2)
+    assert choices() == [False, False]
+    d["merchant"] = "Shop"
+    assert choices() == [False, True]
+
+
+def test_learning_defaults_skip_conflicts_and_returns(service):
+    d = rc.Draft.model_validate(
+        dict(
+            merchant="Store",
+            items=[
+                dict(name="Milk", category="a", cents=100),
+                dict(name="MILK!", category="b", cents=100),
+                dict(name="Toothpaste", category="a", cents=-100),
+                dict(name="Eggs", category="", cents=100),
+                dict(name="Eggs 2X", category="b", cents=100),
+                dict(name="Organic whole milk", category="a", cents=100),
+            ],
+        )
+    )
+    assert [x["enabled"] for x in rc.learning_choices(service, d)] == [False] * 5 + [
+        True
+    ]

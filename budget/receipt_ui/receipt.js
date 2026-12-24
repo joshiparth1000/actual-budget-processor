@@ -267,6 +267,52 @@ function blank() {
     universal: false,
   };
 }
+const overrides = new WeakSet();
+const learningControls = new WeakMap();
+const suggestions = new WeakMap();
+function learningKey(item) {
+  const normalized = (name) =>
+    name
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, " ")
+      .trim();
+  const name = normalized(item.name);
+  const same = draft.items
+    .filter((i) => normalized(i.name) === name)
+    .map((i) => i.category);
+  return JSON.stringify([
+    draft.merchant,
+    item.name,
+    item.category,
+    item.cents > 0,
+    same,
+  ]);
+}
+function updateLearning(item) {
+  const { check, hint } = learningControls.get(item);
+  const suggestion = suggestions.get(item);
+  if (overrides.has(item)) {
+    hint.textContent = item.universal
+      ? "Your choice · Across stores"
+      : "Your choice · This store only";
+  } else if (suggestion && suggestion.key === learningKey(item)) {
+    item.universal = suggestion.enabled;
+    hint.textContent =
+      (item.universal ? "Suggested on · " : "Suggested off · ") +
+      suggestion.reason;
+  } else {
+    item.universal = false;
+    hint.textContent = "This store only until a suggestion is available.";
+  }
+  check.checked = item.universal;
+}
+function applyLearning(choices) {
+  if (!choices || choices.length !== draft.items.length) return;
+  draft.items.forEach((item, n) => {
+    suggestions.set(item, { ...choices[n], key: learningKey(item) });
+    updateLearning(item);
+  });
+}
 function edit(data) {
   draft = data;
   for (const item of draft.items) item.taxable ??= true;
@@ -337,6 +383,7 @@ $("extract").onclick = () =>
     image = r.fingerprint;
     showOverlaps(r.overlap);
     edit(r.draft);
+    applyLearning(r.learning);
     if (!selected) await search(true);
     $("match").scrollIntoView();
   }, "Reading receipt pages…");
@@ -431,15 +478,23 @@ function render() {
     grid.append(category, tax);
     const check = el("input");
     check.type = "checkbox";
-    check.checked = i.universal;
+    const hint = el("p", "", "learning-hint");
+    hint.id = "learning-" + n;
+    check.setAttribute("aria-describedby", hint.id);
+    const scope = label("Learn across merchants ", check);
+    scope.className = "check";
+    learningControls.set(i, { check, hint });
     check.onchange = () => {
+      overrides.add(i);
       i.universal = check.checked;
-      balance(false);
+      updateLearning(i);
+      invalidate();
     };
     box.append(
       grid,
       el("div", "", "item-breakdown"),
-      label("Learn across merchants ", check),
+      scope,
+      hint,
       button("Remove item", () => {
         draft.items.splice(n, 1);
         for (const a of draft.adjustments) {
@@ -510,7 +565,11 @@ $("learn").onclick = () =>
   run(async () => {
     const result = await request("suggest", draft);
     for (const [n, i] of draft.items.entries())
-      if (!i.category) draft.items[n] = result.items[n];
+      if (!i.category)
+        Object.assign(i, {
+          category: result.items[n].category,
+          confidence: result.items[n].confidence,
+        });
     render();
   });
 for (const id of ["merchant", "number", "date", "total"])
@@ -535,6 +594,7 @@ function balance(reset = true) {
     : selected
       ? "Using the selected transaction date."
       : "Defaults to the transaction date once matched.";
+  draft.items.forEach(updateLearning);
   $("verify").hidden = !draft.adjustments.length;
   $("items").className = draft.adjustments.some(
     (a) => a.kind === "tax" && a.item === null && !a.category,
@@ -674,6 +734,7 @@ function balance(reset = true) {
       try {
         const r = await request("totals", draft);
         if (sequence === current) {
+          if (!busy && !proof) applyLearning(r.learning);
           showOverlaps(r.overlap);
           updatePreview();
           showItemTotals(r.breakdown);
