@@ -452,6 +452,7 @@ function showItemTotals(details = []) {
     }
     rows.push(line("Item total", detail.total));
     box.append(...rows);
+    if (detail.quantity_note) box.append(el("p", detail.quantity_note, "hint"));
   }
 }
 function render() {
@@ -500,21 +501,7 @@ function render() {
     tax.className = "tax-option";
     grid.append(category);
     const settings = el("details");
-    settings.append(el("summary", "Tax and learning options"), tax);
-    if (i.quantity != null || i.unit_cents != null) {
-      const qty = field(
-        i.quantity ?? "",
-        (v) => (i.quantity = v.trim() ? Number(v) : null),
-      );
-      qty.inputMode = "decimal";
-      grid.append(
-        label("Quantity or weight", qty),
-        label(
-          "Unit price ($)",
-          field(i.unit_cents, (v) => (i.unit_cents = v === 0 ? null : v), true),
-        ),
-      );
-    }
+    settings.append(el("summary", "Item details and options"), tax);
     const check = el("input");
     check.type = "checkbox";
     const hint = el("p", "", "learning-hint");
@@ -530,6 +517,10 @@ function render() {
       invalidate();
     };
     settings.append(scope, hint);
+    if (i.quantity != null)
+      settings.append(el("p", "Quantity or weight · " + i.quantity));
+    if (i.unit_cents != null)
+      settings.append(el("p", "Unit price · " + money(i.unit_cents)));
     box.append(
       grid,
       el("div", "", "item-breakdown"),
@@ -744,13 +735,7 @@ function balance(reset = true) {
         $("adjustments").children[invalidAdjustment],
       );
     }
-    for (const check of checks)
-      issue(
-        check.message,
-        check.item == null
-          ? "subtotal"
-          : $("items").children[check.item].children[0].children[1].children[0],
-      );
+    for (const check of checks) issue(check.message, "subtotal");
     if (
       Number.isFinite(total) &&
       total !== paid &&
@@ -771,19 +756,6 @@ function balance(reset = true) {
         "Check the repeated items and confirm below the totals",
         "overlapChecked",
       );
-    draft.items.forEach((i, n) => {
-      if (
-        (i.quantity != null &&
-          (!Number.isFinite(i.quantity) ||
-            i.quantity <= 0 ||
-            i.quantity > 1000000)) ||
-        !Number.isFinite(i.unit_cents ?? 0)
-      )
-        issue(
-          "Check quantity and unit price for item " + (n + 1),
-          $("items").children[n],
-        );
-    });
     if (!Number.isFinite(draft.subtotal ?? 0))
       issue("Check the printed subtotal", "subtotal");
     const attention = $("attention");

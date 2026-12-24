@@ -90,12 +90,27 @@ globalThis.fetch = async (url) => {
               page,
               name: "tea",
               cents: 617,
+              quantity: 2,
+              unit_cents: 300,
               category: "food",
             })),
             adjustments: [],
           },
         };
-  } else if (url.endsWith("/totals")) data = { overlap: [], lines: [] };
+  } else if (url.endsWith("/totals"))
+    data = {
+      overlap: [],
+      lines: [],
+      issues: [],
+      breakdown: [
+        {
+          price: 617,
+          adjustments: {},
+          total: 617,
+          quantity_note: "Using the entered amount of $6.17.",
+        },
+      ],
+    };
   else throw Error("Unexpected request " + url);
   return { ok: true, status: 200, json: async () => data };
 };
@@ -148,6 +163,11 @@ test("interrupted mask blocks extraction and page changes clear draft and select
   $("overlapChecked").checked = true;
   $("overlapChecked").onchange();
   assert.equal($("preview").disabled, false);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal($("preview").disabled, false);
+  assert.equal(first.children[0].children.length, 3);
+  assert.match(first.children[1].children.at(-1).textContent, /entered amount/);
+  assert.match(first.children[2].children.at(-1).textContent, /Unit price/);
   tool("Rotate");
   assert.equal($("editor").hidden, true);
   assert.equal($("items").children.length, 0);

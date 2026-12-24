@@ -10,18 +10,20 @@ def rounded(value):
     return int(value.to_integral_value(rounding=ROUND_HALF_UP))
 
 
-def checks(d, *, include_total=False):
-    issues = []
+def quantity_notes(d):
+    """The extended line amount always controls the split."""
     for n, i in enumerate(d.items):
         if i.quantity is not None and i.unit_cents is not None:
             expected = rounded(Decimal(str(i.quantity)) * i.unit_cents)
             if expected != i.cents:
-                issues.append(
-                    dict(
-                        item=n,
-                        message=f"Item {n + 1} · {i.quantity:g} × ${i.unit_cents / 100:.2f} gives ${expected / 100:.2f}. Check the price or quantity.",
-                    )
+                yield (
+                    n,
+                    f"{i.quantity:g} × ${i.unit_cents / 100:.2f} suggests ${expected / 100:.2f}. Using the entered amount of ${i.cents / 100:.2f}.",
                 )
+
+
+def checks(d, *, include_total=False):
+    issues = []
     items = sum(i.cents for i in d.items)
     discounts = sum(a.cents for a in d.adjustments if a.kind == "discount")
     if d.subtotal is not None and d.subtotal not in (items, items + discounts):
