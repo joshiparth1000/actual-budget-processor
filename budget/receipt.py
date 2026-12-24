@@ -14,7 +14,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .log import log, ref
-from .reconciliation import checks, quantity_notes, tax_groups
+from .reconciliation import checks, tax_groups
 from .rules import ZONE, protected
 from .store import trim_learning
 
@@ -249,8 +249,6 @@ def calculate(d, cats, notes, *, draft=False):
             require(False, issues[0]["message"])
     values = []
     breakdown = [dict(price=i.cents, adjustments=defaultdict(int)) for i in d.items]
-    for index, note in quantity_notes(d):
-        breakdown[index]["quantity_note"] = note
     groups = defaultdict(list)
     extras = defaultdict(int)
     paid = d.total

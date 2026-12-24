@@ -107,7 +107,6 @@ globalThis.fetch = async (url) => {
           price: 617,
           adjustments: {},
           total: 617,
-          quantity_note: "Using the entered amount of $6.17.",
         },
       ],
     };
@@ -166,8 +165,8 @@ test("interrupted mask blocks extraction and page changes clear draft and select
   await new Promise((resolve) => setTimeout(resolve, 350));
   assert.equal($("preview").disabled, false);
   assert.equal(first.children[0].children.length, 3);
-  assert.match(first.children[1].children.at(-1).textContent, /entered amount/);
-  assert.match(first.children[2].children.at(-1).textContent, /Unit price/);
+  assert.equal(first.children[1].children.length,1);
+  assert.equal(first.children[2].children.length,4);
   tool("Rotate");
   assert.equal($("editor").hidden, true);
   assert.equal($("items").children.length, 0);

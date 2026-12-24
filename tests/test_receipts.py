@@ -690,19 +690,17 @@ def test_weighted_receipt_reconciliation():
     d.items[6].quantity = 2.15
     lines, paid, details = rc.calculate(d, {"a", "b"}, "minimal")
     assert paid == 3423 and sum(line["amount"] for line in lines) == -paid
-    assert "$2.72" in details[6]["quantity_note"] and not rc.checks(
-        d, include_total=True
-    )
+    assert details[6]["price"] == 272 and not rc.checks(d, include_total=True)
 
 
-def test_quantity_advice_allows_approval_but_requires_reconciliation(service):
+def test_quantity_is_ignored_for_approval_but_requires_reconciliation(service):
     c = opened(service)
     p = sample(c)
     d = p["draft"]
     d["items"][0].update(quantity=2, unit_cents=450)
     d["subtotal"] = 1234
     r = c.post("/receipts/totals", json=d).json()
-    assert not r["issues"] and "$9.00" in r["breakdown"][0]["quantity_note"]
+    assert not r["issues"] and "quantity_note" not in r["breakdown"][0]
     for field in ["subtotal", "total"]:
         d[field] -= 1
         assert c.post("/receipts/preview", json=p).status_code == 422
@@ -769,6 +767,10 @@ def test_one_arithmetic_recheck(service, outcome):
         json=dict(pages=[page("red")], recheck=outcome != "no_consent"),
     )
     assert r.is_success, r.text
+    assert all(
+        not {"quantity", "unit_cents"}.intersection(i)
+        for i in r.json()["draft"]["items"]
+    )
     assert len(calls) == (1 if outcome == "no_consent" else 2)
     assert r.json()["draft"]["items"][6]["cents"] == (
         272 if outcome == "correct" else 209

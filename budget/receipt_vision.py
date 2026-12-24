@@ -244,7 +244,9 @@ def extract(s, session, data, cats):
             410,
         )
         return dict(
-            draft=draft.model_dump(),
+            draft=draft.model_dump(
+                exclude={"items": {"__all__": {"quantity", "unit_cents"}}}
+            ),
             fingerprint=key,
             overlap=overlaps(draft.items),
             learning=learning_choices(s, draft),

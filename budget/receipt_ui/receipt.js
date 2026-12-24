@@ -438,7 +438,7 @@ function showItemTotals(details = []) {
     const detail = details[n];
     box.replaceChildren();
     if (!detail) continue;
-    const rows = [line("Price", detail.price)];
+    const rows = [];
     for (const [kind, amount] of Object.entries(detail.adjustments)) {
       if (amount || kind === "tax")
         rows.push(
@@ -452,7 +452,6 @@ function showItemTotals(details = []) {
     }
     rows.push(line("Item total", detail.total));
     box.append(...rows);
-    if (detail.quantity_note) box.append(el("p", detail.quantity_note, "hint"));
   }
 }
 function render() {
@@ -517,10 +516,6 @@ function render() {
       invalidate();
     };
     settings.append(scope, hint);
-    if (i.quantity != null)
-      settings.append(el("p", "Quantity or weight · " + i.quantity));
-    if (i.unit_cents != null)
-      settings.append(el("p", "Unit price · " + money(i.unit_cents)));
     box.append(
       grid,
       el("div", "", "item-breakdown"),
