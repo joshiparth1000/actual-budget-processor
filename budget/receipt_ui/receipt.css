@@ -452,3 +452,26 @@ header small {
 #editor :is(input, select, button, #items, #adjustments, #difference) {
   scroll-margin-top: 95px;
 }
+.date-hint {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 400;
+  color: #536464;
+  margin-top: 5px;
+}
+.item-breakdown:not(:empty) {
+  background: #f3f7f5;
+  border-radius: 12px;
+  padding: 6px 14px;
+  font-size: 0.94rem;
+  font-variant-numeric: tabular-nums;
+}
+.item-breakdown .pair:last-child {
+  border: 0;
+  color: #075b51;
+  font-weight: 700;
+  font-size: 1rem;
+}
+#items[aria-busy="true"] .item-breakdown {
+  visibility: hidden;
+}

@@ -230,20 +230,24 @@ def allocation_order(a):
     return (priority.index(a.kind), a.item is None, a.item or 0, a.category, a.cents)
 
 
-def calculate(d, cats, notes):
+def calculate(d, cats, notes, *, draft=False):
     require(d.currency.upper() == "USD", "Only USD receipts are supported.")
-    require(
-        d.items and norm(d.merchant) and d.date and d.total > 0,
-        "Enter the merchant, date, total and items.",
-    )
-    date.fromisoformat(d.date)
+    require(d.items, "Enter receipt items.")
+    if not draft:
+        require(
+            norm(d.merchant) and d.total > 0, "Enter the merchant and receipt total."
+        )
+        date.fromisoformat(d.date)
     values = []
+    breakdown = [dict(price=i.cents, adjustments=defaultdict(int)) for i in d.items]
     groups = defaultdict(list)
     extras = defaultdict(int)
     paid = d.total
+    complete = True
     for i in d.items:
+        complete = complete and bool(norm(i.name)) and i.category in cats
         require(
-            norm(i.name) and i.category in cats and i.cents,
+            i.cents and (draft or complete),
             "Check item amounts, descriptions and categories.",
         )
         values.append(i.cents)
@@ -260,6 +264,7 @@ def calculate(d, cats, notes):
         if a.item is not None:
             require(a.item < len(values), "Choose an existing item.")
             values[a.item] += a.cents
+            breakdown[a.item]["adjustments"][a.kind] += a.cents
         elif a.category:
             require(a.category in cats, "Choose a visible category.")
             extras[a.category] += a.cents
@@ -272,19 +277,22 @@ def calculate(d, cats, notes):
                 max(0, v) if a.kind != "tax" or d.items[n].taxable is not False else 0
                 for n, v in enumerate(values)
             ]
-            values = [
-                v + p for v, p in zip(values, allocate(a.cents, weights), strict=True)
-            ]
-    for i, v in zip(d.items, values, strict=True):
+            for n, part in enumerate(allocate(a.cents, weights)):
+                values[n] += part
+                breakdown[n]["adjustments"][a.kind] += part
+    for i, v, detail in zip(d.items, values, breakdown, strict=True):
+        detail["total"] = v
         require(
             i.cents * v >= 0,
             "An adjustment reverses an item. Enter a return separately.",
         )
         extras[i.category] += v
-    require(
-        paid > 0 and sum(extras.values()) == paid,
-        "Items and adjustments must balance to the receipt total.",
-    )
+    if not (complete and paid > 0 and sum(extras.values()) == paid):
+        if draft:
+            return [], paid, breakdown
+        raise HTTPException(
+            422, "Items and adjustments must balance to the receipt total."
+        )
     result = []
     for cat, value in extras.items():
         require(
@@ -300,7 +308,7 @@ def calculate(d, cats, notes):
                 for i in groups[cat]
             )
         result.append(line)
-    return result, paid
+    return result, paid, breakdown
 
 
 def product(s, merchant, name):
@@ -405,7 +413,10 @@ def plan(s, p, refs, session):
         "Transaction changed. Search again.",
         409,
     )
-    lines, paid = calculate(d, refs["categories"], p.notes)
+    # Only fall back after verifying the selected ledger row and its version.
+    if not d.date:
+        d.date = x["date"]
+    lines, paid, breakdown = calculate(d, refs["categories"], p.notes)
     require(
         paid == -x["amount"],
         "The amount must match the posted charge. Explain any difference first.",
@@ -492,7 +503,7 @@ def plan(s, p, refs, session):
         previous[0]["id"] if previous else None,
     )
     if not p.proof:
-        return dict(**summary, proof=proof)
+        return dict(**summary, proof=proof, breakdown=breakdown)
     require(
         p.proof.isascii() and hmac.compare_digest(proof, p.proof),
         "Preview changed. Review it again.",

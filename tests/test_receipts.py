@@ -426,7 +426,7 @@ def test_reordered_adjustments(service):
     results = set()
     for order in permutations(adjustments):
         draft = rc.Draft.model_validate(dict(d, adjustments=list(order)))
-        lines, paid = rc.calculate(draft, {"a", "b"}, "minimal")
+        lines, paid, _ = rc.calculate(draft, {"a", "b"}, "minimal")
         assert paid == 2000
         results.add(tuple(row["amount"] for row in lines))
     assert len(results) == 1
@@ -548,3 +548,51 @@ def test_disallow_inverted_discount(service):
     d = sample(c)["draft"]
     d.update(total=934, adjustments=[dict(kind="discount", cents=-300, item=1)])
     assert c.post("/receipts/totals", json=d).status_code == 422
+
+
+def test_item_breakdown_and_date_fallback(service):
+    c = opened(service)
+    p = sample(c)
+    d = p["draft"]
+    d.pop("date")
+    d["items"][0].update(cents=1000, taxable=True)
+    d["items"][1].update(cents=200, taxable=False)
+    d["adjustments"] = [
+        dict(kind="discount", item=0, cents=-100),
+        dict(kind="tax", cents=90),
+        dict(kind="fee", category="b", cents=20),
+        dict(kind="tip", item=1, cents=24),
+    ]
+    p["confirmed"] = True
+    expected = [
+        dict(price=1000, adjustments={"discount": -100, "tax": 90}, total=990),
+        dict(price=200, adjustments={"tax": 0, "tip": 24}, total=224),
+    ]
+    result = c.post("/receipts/totals", json=d).json()
+    assert result["breakdown"] == expected
+    assert {x["category"]: x["amount"] for x in result["lines"]} == {
+        "a": -990,
+        "b": -244,
+    }
+    assert preview(c, p)["breakdown"] == expected
+    assert c.post("/receipts/approve", json=p).is_success
+    assert (
+        "breakdown"
+        not in service.store.run("select totals from receipt_audit")[0]["totals"]
+    )
+
+
+def test_recalculate_before_matching_total(service):
+    c = opened(service)
+    p = sample(c)
+    d = p["draft"]
+    d.update(date="", adjustments=[dict(kind="tax", cents=101)])
+    for item in d["items"]:
+        item["cents"] = 500
+    result = c.post("/receipts/totals", json=d).json()
+    assert result["lines"] == []
+    assert [x["total"] for x in result["breakdown"]] == [551, 550]
+    d["items"][0]["taxable"] = False
+    result = c.post("/receipts/totals", json=d).json()
+    assert [x["total"] for x in result["breakdown"]] == [500, 601]
+    assert c.post("/receipts/preview", json=dict(p, confirmed=True)).status_code == 422

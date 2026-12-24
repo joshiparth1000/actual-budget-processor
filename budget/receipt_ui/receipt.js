@@ -271,6 +271,7 @@ function edit(data) {
   draft = data;
   for (const item of draft.items) item.taxable ??= true;
   for (const id of ["merchant", "date", "number"]) $(id).value = draft[id];
+  draft.date = $("date").value;
   $("total").value = draft.total ? dollars(draft.total) : "";
   $("editor").hidden = false;
   render();
@@ -280,7 +281,7 @@ $("manual").onclick = () => {
   clearDraft();
   edit({
     merchant: selected?.merchant || "",
-    date: selected?.date || "",
+    date: "",
     number: "",
     currency: "USD",
     total: selected?.amount || 0,
@@ -361,6 +362,30 @@ const kinds = {
   payment: "Other payment",
   other: "Other adjustment",
 };
+const line = (title, value) => {
+  const row = el("div", "", "pair");
+  row.append(
+    el("span", title),
+    el("strong", Number.isFinite(value) ? money(value) : "—"),
+  );
+  return row;
+};
+
+function showItemTotals(details = []) {
+  $("items").setAttribute("aria-busy", "false");
+  for (const n of draft.items.keys()) {
+    const box = $("items").children[n].children[1];
+    const detail = details[n];
+    box.replaceChildren();
+    if (!detail) continue;
+    const rows = [line("Price", detail.price)];
+    for (const [kind, amount] of Object.entries(detail.adjustments)) {
+      if (amount || kind === "tax") rows.push(line(kinds[kind], amount));
+    }
+    rows.push(line("Item total", detail.total));
+    box.append(...rows);
+  }
+}
 function render() {
   $("items").replaceChildren();
   draft.items.forEach((i, n) => {
@@ -413,6 +438,7 @@ function render() {
     };
     box.append(
       grid,
+      el("div", "", "item-breakdown"),
       label("Learn across merchants ", check),
       button("Remove item", () => {
         draft.items.splice(n, 1);
@@ -503,6 +529,12 @@ function balance(reset = true) {
     $("confirmed").checked = false;
     $("overlapChecked").checked = false;
   }
+  $("date").value = draft.date || selected?.date || "";
+  $("dateHint").textContent = draft.date
+    ? "Using the receipt date. Clear it to use the transaction date."
+    : selected
+      ? "Using the selected transaction date."
+      : "Defaults to the transaction date once matched.";
   $("verify").hidden = !draft.adjustments.length;
   $("items").className = draft.adjustments.some(
     (a) => a.kind === "tax" && a.item === null && !a.category,
@@ -532,14 +564,6 @@ function balance(reset = true) {
   const amount = selected?.amount;
   const gap = amount - paid;
   const box = $("difference");
-  const line = (title, value) => {
-    const row = el("div", "", "pair");
-    row.append(
-      el("span", title),
-      el("strong", Number.isFinite(value) ? money(value) : "—"),
-    );
-    return row;
-  };
   box.replaceChildren(
     line("Receipt total", draft.total),
     line("Allocated", total),
@@ -589,7 +613,7 @@ function balance(reset = true) {
     }
     if (!selected) issue("Select a posted transaction", "match");
     if (!draft.merchant.trim()) issue("Enter the merchant", "merchant");
-    if (!$("date").value) issue("Enter the purchase date", "date");
+
     if (!(draft.total > 0)) issue("Enter a valid receipt total", "total");
     if (!draft.items.length) issue("Add at least one item", "add");
     if (missing >= 0) {
@@ -639,34 +663,38 @@ function balance(reset = true) {
   updatePreview();
   $("balance").replaceChildren();
   if (
-    missing < 0 &&
+    draft.items.every((item) => item.cents) &&
     invalidAdjustment < 0 &&
     draft.items.length &&
-    total === paid &&
-    $("date").value &&
-    draft.merchant.trim()
+    Number.isFinite(draft.total)
   ) {
     const current = sequence;
+    $("items").setAttribute("aria-busy", "true");
     delay = setTimeout(async () => {
       try {
         const r = await request("totals", draft);
         if (sequence === current) {
           showOverlaps(r.overlap);
           updatePreview();
-          $("balance").replaceChildren(formatTotals(r.lines));
+          showItemTotals(r.breakdown);
+          if (r.lines.length)
+            $("balance").replaceChildren(formatTotals(r.lines));
         }
       } catch (e) {
-        if (sequence === current) $("balance").textContent = e.message;
+        if (sequence === current) {
+          showItemTotals();
+          $("balance").textContent = e.message;
+        }
       }
-    }, 600);
-  }
+    }, 250);
+  } else showItemTotals();
 }
 $("overlapChecked").onchange = $("confirmed").onchange = () => balance(false);
 function proposal() {
   const { account, id, date, version } = selected;
   return {
     target: { account, id, date, version },
-    draft,
+    draft: { ...draft, date: draft.date || selected.date },
     notes: $("notes").value,
     confirmed: $("confirmed").checked,
     overlap_checked: $("overlapChecked").checked,
@@ -675,9 +703,9 @@ function proposal() {
 }
 $("preview").onclick = () =>
   run(async () => {
-    clearTimeout(delay);
     const r = await request("preview", proposal());
     proof = r.proof;
+    showItemTotals(r.breakdown);
     const names = {
       split: "Split by category",
       recategorize: "Change category",

@@ -76,7 +76,9 @@ def handle(s, op, data, auth):
         # Display only. Preview and approval independently reload Actual categories.
         draft = receipt.Draft.model_validate(data)
         cats = {i.category for i in [*draft.items, *draft.adjustments] if i.category}
-        result["lines"], _ = receipt.calculate(draft, cats, "minimal")
+        result["lines"], _, result["breakdown"] = receipt.calculate(
+            draft, cats, "minimal", draft=True
+        )
         result["overlap"] = receipt.overlaps(draft.items)
         return result
     if op not in {"search", "extract", "suggest", "preview", "approve"}:

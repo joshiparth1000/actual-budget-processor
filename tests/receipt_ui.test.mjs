@@ -147,7 +147,7 @@ test("duplicate clears unrelated match", async () => {
   assert.match($("status").textContent, /original transaction/);
 });
 
-test("balanced adjustments explain missing date, retain confirmation, default tax to yes", async () => {
+test("balanced adjustments use the matched date, retain confirmation, default tax to yes", async () => {
   await $("search").onclick();
   $("matches").children[0].onclick();
   $("manual").onclick();
@@ -175,9 +175,11 @@ test("balanced adjustments explain missing date, retain confirmation, default ta
   change($("date"), "");
   $("confirmed").checked = true;
   $("confirmed").onchange();
-  assert.equal($("preview").disabled, true);
-  assert.match($("blockers").children[1].textContent, /purchase date/);
-  change($("date"), purchase.date);
+  assert.equal($("preview").disabled, false);
+  assert.equal($("date").value, purchase.date);
+  assert.match($("dateHint").textContent, /selected transaction/);
+  change($("date"), "2025-12-29");
+  assert.equal($("date").value, "2025-12-29");
   $("notes").onchange();
   assert.equal($("confirmed").checked, true);
   assert.equal($("preview").disabled, false);
