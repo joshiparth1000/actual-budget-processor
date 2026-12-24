@@ -14,6 +14,7 @@ from .models import Cleanup, Decision, Outcome, State, Transaction
 from .rules import ZONE, norm
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS receipt_mail(hash TEXT PRIMARY KEY,message TEXT,expires REAL NOT NULL,session TEXT);
 CREATE TABLE IF NOT EXISTS receipt_session(id TEXT PRIMARY KEY,started REAL,expires REAL,image TEXT);
 CREATE TABLE IF NOT EXISTS receipt_audit(id INTEGER PRIMARY KEY,target TEXT,version TEXT,merchant TEXT,account TEXT,totals TEXT,stamp REAL,operation TEXT);
 CREATE INDEX IF NOT EXISTS receipt_target ON receipt_audit(target,id);

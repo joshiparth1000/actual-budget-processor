@@ -60,7 +60,10 @@ def make_app(env):
             raise
 
     app = create(
-        service, lifespan, (lambda: queue.put("decision")) if enabled else None
+        service,
+        lifespan,
+        (lambda: queue.put("decision")) if enabled else None,
+        cleanup=(lambda: queue.put("cleanup")) if enabled else None,
     )
     if enabled:
         app.state.workers = queue

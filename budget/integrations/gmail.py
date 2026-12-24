@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import re
 import time
 from datetime import datetime
 from email import policy
@@ -138,6 +140,24 @@ class Gmail(Transport):
                     "token=" + token + "&" in message["html"]
                     for token in (approve, deny)
                 )
+            )
+
+        return self._trash_verified(mid, verified)
+
+    def trash_receipt_link(self, mid, link_hash):
+        if self.live or self.env.get("MODE", "dry-run") != "dry-run":
+            raise PermissionError("Invalid receipt mode")
+        prefix = self.env["PUBLIC_URL"].rstrip("/") + "/receipts#"
+
+        def verified(message):
+            if message["subject"] != "[DRY RUN] Review a receipt":
+                return False
+            links = re.findall(
+                r'href="' + re.escape(prefix) + r'([A-Za-z0-9_-]{43})"', message["html"]
+            )
+            return (
+                len(links) == 1
+                and hashlib.sha256(links[0].encode()).hexdigest() == link_hash
             )
 
         return self._trash_verified(mid, verified)

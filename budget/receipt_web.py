@@ -39,6 +39,10 @@ def exchange(s, token):
             EXPIRED,
             410,
         )
+        db.execute(
+            "update receipt_mail set session=? where hash=?",
+            (access.digest(secret), access.digest(token)),
+        )
         db.execute("delete from receipt_session where expires<=?", (now,))
         db.execute(
             "insert into receipt_session(id,started,expires) values(?,?,?)",
@@ -105,7 +109,7 @@ def handle(s, op, data, auth):
     return result
 
 
-def mount(app, s):
+def mount(app, s, cleanup=None):
     @app.get("/receipts")
     def page():
         return HTMLResponse((UI / "index.html").read_text())
@@ -152,6 +156,12 @@ def mount(app, s):
             data = json.loads(body)
             require(isinstance(data, dict), "Check the submitted fields.")
             result = await run_in_threadpool(handle, s, op, data, auth)
+            if cleanup and op in ("approve", "cancel"):
+                try:
+                    cleanup()
+                except Exception as exc:
+                    # The next scheduled cleanup will retry without invalidating the saved result.
+                    log("receipt_cleanup_enqueue_failed", error=type(exc).__name__)
             if "expires" in result:
                 result["remaining"] = max(0, result["expires"] - time.time())
             return result

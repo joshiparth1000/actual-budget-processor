@@ -56,7 +56,7 @@ At 08:15 Phoenix time the service checks Actual schedules for missed observation
 
 ## Receipt splits
 
-Open `/receipts` on the review host to request a single-use link at the configured review mailbox. Open it within 15 minutes. Sessions expire after 15 minutes of inactivity or one hour in total. Approval and cancellation end the session. A session permits five model requests including retries. Manual entry remains available after the limit.
+Open `/receipts` on the review host to request a single-use link at the configured review mailbox. Open it within 15 minutes. Sessions expire after 15 minutes of inactivity or one hour in total. Approval and cancellation end the session and queue the verified receipt-link email for Gmail Trash. Scheduled cleanup also removes read or unread inbox copies after an unopened link or active session expires. Archived messages are left alone. A session permits five model requests including retries. Manual entry remains available after the limit.
 
 Select an existing cleared USD purchase or start with a receipt. Use the camera, choose up to five pages of JPEG, PNG, HEIC or PDF for one receipt, or enter items manually. Crop, mask and review each page locally. Extraction sends prepared images and visible category names through the configured proxy to OpenAI. Manual entry skips the model. Check the match, item categories, adjustments and final totals before approval. The processor rechecks the transaction and visible categories before saving.
 

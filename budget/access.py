@@ -54,6 +54,11 @@ def issue(store, purpose, item=None):
                 ),
             ),
         )
+        if purpose == "receipt":
+            db.execute(
+                "insert into receipt_mail(hash,expires) select hash,expires from access where hash=?",
+                (digest(token),),
+            )
     return token
 
 
@@ -64,7 +69,7 @@ def email_link(s, purpose, subject, label):
     path = "receipts" if purpose == "receipt" else "access"
     origin = s.api.env["PUBLIC_URL"].rstrip("/")
     try:
-        s.reviews.message(
+        sent = s.reviews.message(
             digest(token),
             subject,
             f'<p><a href="{origin}/{path}#{token}">{label}</a></p><p>Open once within 15 minutes. If you did not request this, ignore this message.</p>',
@@ -75,6 +80,11 @@ def email_link(s, purpose, subject, label):
             (purpose, digest(token)),
         )
         raise
+    if purpose == "receipt":
+        s.store.run(
+            "update receipt_mail set message=? where hash=?",
+            (sent["id"], digest(token)),
+        )
     log("receipt_access_sent" if purpose == "receipt" else "upload_link_sent")
     return True
 

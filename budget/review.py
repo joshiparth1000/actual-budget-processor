@@ -149,7 +149,30 @@ class Reviews:
             str(reason),
         )
 
+    def cleanup_receipt_links(self):
+        # Exchange atomically swaps the link deadline for the sliding session deadline.
+        rows = self.store.run(
+            """select m.hash,m.message from receipt_mail m
+            left join receipt_session r on r.id=m.session
+            where case when m.session is null then m.expires else coalesce(r.expires,0) end<=?""",
+            (time.time(),),
+        )
+        for row in rows:
+            try:
+                key = row["hash"]
+                mid = row["message"]
+                if not mid:
+                    # Gmail may have accepted the message before the send response was lost.
+                    sent = self.sent_copy(key)
+                    mid = sent["id"] if sent else None
+                result = self.api.trash_receipt_link(mid, key) if mid else "not_sent"
+                self.store.run("delete from receipt_mail where hash=?", (key,))
+                log("receipt_link_cleaned", result=result)
+            except Exception as exc:
+                log("receipt_link_cleanup_failed", error=type(exc).__name__)
+
     def cleanup(self):
+        self.cleanup_receipt_links()
         # A decision can arrive after Gmail accepts the send but before we save its ID.
         for item in self.store.run("""select distinct i.id from item i join notice n on n.item=i.id
             where n.sent is null and i.state in ('verified','completed')"""):

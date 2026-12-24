@@ -1102,3 +1102,71 @@ def test_reminder_quiet_hours(tmp_path, monkeypatch):
     now += 9 * 3600
     s.notify()
     assert len(s.api.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "read",
+        "unread",
+        "archived",
+        "wrong_link",
+        "wrong_subject",
+        "missing_sent",
+        "wrong_host",
+        "live",
+    ],
+)
+def test_receipt_link_guard(case, monkeypatch):
+    from budget.access import digest
+
+    api = Clients(
+        dict(
+            BUDGET_ID="test",
+            MODE="live" if case == "live" else "dry-run",
+            PUBLIC_URL="https://example.org",
+        ),
+        None,
+    )
+    token = "A" * 43
+    msg = EmailMessage()
+    msg["Subject"] = (
+        "[DRY RUN] Review a receipt" if case != "wrong_subject" else "Review a receipt"
+    )
+    host = "other.org" if case == "wrong_host" else "example.org"
+    msg.set_content(
+        f'<a href="https://{host}/receipts#{token}">Open receipt review</a>',
+        subtype="html",
+    )
+    labels = {"SENT", "INBOX"}
+    if case == "missing_sent":
+        labels.remove("SENT")
+    if case == "archived":
+        labels.remove("INBOX")
+    if case == "unread":
+        labels.add("UNREAD")
+    calls = []
+
+    def request(path, method, **kw):
+        calls.append((path, method))
+        return dict(
+            id="mail",
+            threadId="thread",
+            internalDate="0",
+            labelIds=list(labels),
+            raw=base64.urlsafe_b64encode(msg.as_bytes()).decode(),
+        )
+
+    monkeypatch.setattr(api, "_gmail_request", request)
+    if case in ("read", "unread", "archived"):
+        assert api.trash_receipt_link("mail", digest(token)) == (
+            "already_out_of_inbox" if case == "archived" else "trashed"
+        )
+    else:
+        with pytest.raises(PermissionError):
+            api.trash_receipt_link(
+                "mail", digest(token + "x" if case == "wrong_link" else token)
+            )
+    assert [p for p, m in calls if m == "POST"] == (
+        ["messages/mail/trash"] if case in ("read", "unread") else []
+    )

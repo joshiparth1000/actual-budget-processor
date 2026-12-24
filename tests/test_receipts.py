@@ -802,3 +802,61 @@ def test_migrate_learning_cache(tmp_path):
         assert {
             r["name"] for r in store.run("pragma table_info(receipt_learning)")
         } == {"product", "category", "streak", "uses", "shared"}
+
+
+@pytest.mark.parametrize(
+    "end", ["approve", "cancel", "unopened", "inactive", "lost_response"]
+)
+def test_receipt_email_lifecycle(service, end):
+    s = service
+    cleaned = []
+    wake = []
+    c = TestClient(
+        create(s, cleanup=lambda: wake.append(True)),
+        headers={"Origin": s.api.env["PUBLIC_URL"]},
+    )
+    assert c.post("/receipts/request", json={}).json()["requested"]
+    token = re.search("/receipts#([\\w-]+)", s.api.sent[0].get_content())[1]
+    from budget.access import digest
+
+    def cleanup(mid, key):
+        assert key == digest(token)
+        cleaned.append(mid)
+        if len(cleaned) == 1:
+            raise RuntimeError("temporary")
+        return "trashed"
+
+    s.api.trash_receipt_link = cleanup
+    s.reviews.cleanup()
+    assert not cleaned
+    if end in ("unopened", "lost_response"):
+        s.store.run("update receipt_mail set expires=0")
+        if end == "lost_response":
+            s.store.run("update receipt_mail set message=null")
+            s.reviews.sent_copy = lambda key: (
+                {"id": "notice-1"} if key == digest(token) else None
+            )
+    else:
+        r = c.post("/receipts/open", json={"token": token})
+        c.headers["x-receipt-session"] = r.json()["session"]
+        s.store.run("update receipt_mail set expires=0")
+        s.reviews.cleanup()
+        assert not cleaned
+        if end == "inactive":
+            s.store.run("update receipt_session set expires=0")
+        elif end == "cancel":
+            assert c.post("/receipts/cancel", json={}).is_success
+        else:
+            p = sample(c)
+            assert c.post("/receipts/approve", json=p).status_code == 409
+            preview(c, p)
+            s.reviews.cleanup()
+            assert not wake and not cleaned
+            assert c.post("/receipts/approve", json=p).is_success
+    assert bool(wake) == (end in ("approve", "cancel"))
+    s.reviews.cleanup()
+    assert s.store.run("select 1 from receipt_mail")
+    s.reviews.cleanup()
+    s.reviews.cleanup()
+    assert cleaned == ["notice-1", "notice-1"]
+    assert not s.store.run("select 1 from receipt_mail")

@@ -28,7 +28,7 @@ def normalize(value):
     return "approved" if value == "approved" else ""
 
 
-def create(service, lifespan=None, wake=None):
+def create(service, lifespan=None, wake=None, cleanup=None):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/metrics", response_class=PlainTextResponse)
@@ -222,5 +222,5 @@ def create(service, lifespan=None, wake=None):
     if service.api.env.get("SCHEDULER_ENABLED", "true") == "true":
         mount(app, service, wake)
         if service.api.env.get("RECEIPT_MODE") == "dry-run":
-            receipt_web.mount(app, service)
+            receipt_web.mount(app, service, cleanup)
     return app
