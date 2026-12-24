@@ -79,10 +79,11 @@ def handle(s, op, data, auth):
         result["lines"], _, result["breakdown"] = receipt.calculate(
             draft, cats, "minimal", draft=True
         )
+        result["issues"] = receipt.checks(draft)
         result["overlap"] = receipt.overlaps(draft.items)
         result["learning"] = receipt.learning_choices(s, draft)
         return result
-    if op not in {"search", "extract", "suggest", "preview", "approve"}:
+    if op not in {"search", "extract", "preview", "approve"}:
         raise HTTPException(404)
     refs = receipt.references(s, op)
     if op == "search":
@@ -93,10 +94,6 @@ def handle(s, op, data, auth):
         )
     elif op == "extract":
         result.update(receipt_vision.extract(s, session, data, refs["categories"]))
-    elif op == "suggest":
-        draft = receipt.Draft.model_validate(data)
-        receipt.suggest(s, draft, refs["categories"])
-        result["items"] = [i.model_dump() for i in draft.items]
     else:
         p = receipt.Proposal.model_validate(data)
         require(

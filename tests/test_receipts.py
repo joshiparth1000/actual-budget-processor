@@ -230,8 +230,6 @@ def test_allocation(service):
             dict(kind="payment", category="a", cents=-100),
         ],
     )
-    assert c.post("/receipts/preview", json=p).status_code == 422
-    p["confirmed"] = True
     r = preview(c, p)
     assert {x["category"]: x["amount"] for x in r["lines"]} == dict(a=-880, b=-354)
     assert rc.allocate(-2, [1, 1, 1]) == [-1, -1, 0]
@@ -332,8 +330,8 @@ def test_local_totals_and_learning_revisions(service):
     assert len(c.post("/receipts/totals", json=draft).json()["lines"]) == 2
     d = rc.Draft.model_validate(draft)
     with service.store.connect() as db:
-        rc.learn(db, service, d, "tx", 1)
-        rc.learn(db, service, d, "tx", 2)
+        rc.learn(db, service, d)
+        rc.learn(db, service, d, revision=True)
     assert {
         r["streak"] for r in service.store.run("select streak from receipt_learning")
     } == {1}
@@ -366,17 +364,16 @@ def test_revision_releases_old_receipt_and_rolls_back_on_failure(service):
     preview(c, p)
     p["revision"] = True
     service.store.run(
-        "create trigger fail_vote before insert on receipt_vote begin select raise(abort,'fail'); end"
+        "create trigger fail_cache before insert on receipt_learning begin select raise(abort,'fail'); end"
     )
     assert c.post("/receipts/approve", json=p).status_code == 503
     assert service.store.run("select * from receipt_seen") == old
     assert service.store.run("select * from receipt_basket") == basket
-    assert len(service.store.run("select * from receipt_vote")) == 3
-    service.store.run("drop trigger fail_vote")
+    assert len(service.store.run("select * from receipt_learning")) == 3
+    service.store.run("drop trigger fail_cache")
     assert c.post("/receipts/approve", json=p).is_success
     assert len(service.store.run("select * from receipt_audit")) == 2
-    assert len(service.store.run("select * from receipt_learning")) == 1
-    assert len(service.store.run("select * from receipt_vote")) == 1
+    assert len(service.store.run("select * from receipt_learning")) == 4
     assert not service.store.run("select * from receipt_seen")
     assert len(service.store.run("select * from receipt_basket")) == 1
     service.api.existing[0]["id"] = "other"
@@ -391,15 +388,15 @@ def test_revision_preserves_other_purchases(service):
     c = opened(service)
     d = rc.Draft.model_validate(sample(c)["draft"])
     with service.store.connect() as db:
-        rc.learn(db, service, d, "first", 1)
+        rc.learn(db, service, d)
         d.items[0].category = "b"
-        rc.learn(db, service, d, "second", 2)
+        rc.learn(db, service, d)
         d.items.pop(0)
-        rc.learn(db, service, d, "second", 3)
+        rc.learn(db, service, d, revision=True)
     assert sorted(
         (r["category"], r["streak"])
         for r in service.store.run("select * from receipt_learning")
-    ) == [("a", 1), ("b", 2)]
+    ) == [("b", 1), ("b", 2)]
 
 
 def test_reordered_adjustments(service):
@@ -563,9 +560,13 @@ def test_item_breakdown_and_date_fallback(service):
         dict(kind="fee", category="b", cents=20),
         dict(kind="tip", item=1, cents=24),
     ]
-    p["confirmed"] = True
     expected = [
-        dict(price=1000, adjustments={"discount": -100, "tax": 90}, total=990),
+        dict(
+            price=1000,
+            estimated=True,
+            adjustments={"discount": -100, "tax": 90},
+            total=990,
+        ),
         dict(price=200, adjustments={"tax": 0, "tip": 24}, total=224),
     ]
     result = c.post("/receipts/totals", json=d).json()
@@ -595,7 +596,7 @@ def test_recalculate_before_matching_total(service):
     d["items"][0]["taxable"] = False
     result = c.post("/receipts/totals", json=d).json()
     assert [x["total"] for x in result["breakdown"]] == [500, 601]
-    assert c.post("/receipts/preview", json=dict(p, confirmed=True)).status_code == 422
+    assert c.post("/receipts/preview", json=p).status_code == 422
 
 
 def test_learning_defaults_and_merchant_override(service):
@@ -610,10 +611,10 @@ def test_learning_defaults_and_merchant_override(service):
         return [x["enabled"] for x in r.json()["learning"]]
 
     assert choices() == [True, False]
-    assert not service.store.run("select * from receipt_vote")
+    assert not service.store.run("select * from receipt_learning")
     d["items"][1]["universal"] = True
     with service.store.connect() as db:
-        rc.learn(db, service, rc.Draft.model_validate(d), "one", 1)
+        rc.learn(db, service, rc.Draft.model_validate(d))
     assert choices() == [False, True]
     d["merchant"] = "Elsewhere"
     assert choices() == [True, True]
@@ -621,7 +622,7 @@ def test_learning_defaults_and_merchant_override(service):
     assert choices() == [True, False]
     d["items"][1].update(category="b", universal=False)
     with service.store.connect() as db:
-        rc.learn(db, service, rc.Draft.model_validate(d), "two", 2)
+        rc.learn(db, service, rc.Draft.model_validate(d))
     assert choices() == [False, False]
     d["merchant"] = "Shop"
     assert choices() == [False, True]
@@ -644,3 +645,130 @@ def test_learning_defaults_skip_conflicts_and_returns(service):
     assert [x["enabled"] for x in rc.learning_choices(service, d)] == [False] * 5 + [
         True
     ]
+
+
+def mixed_receipt():
+    items = [
+        rc.Item(
+            name=f"Line {n}",
+            cents=price,
+            tax_code=code,
+            category="a" if n == 0 else "b",
+            confidence="high",
+        )
+        for n, (price, code) in enumerate(
+            zip([1598, 367, 446, 366, 146, 49, 272], "ARBRCCC", strict=True)
+        )
+    ]
+    items[4].quantity, items[4].unit_cents = 2, 73
+    items[6].quantity, items[6].unit_cents = 2.8, 97
+    return rc.Draft(
+        merchant="Example",
+        date="2025-01-01",
+        subtotal=3244,
+        total=3423,
+        items=items,
+        adjustments=[
+            rc.Adjustment(kind="tax", rate=rate, cents=amount)
+            for rate, amount in [(8.1, 36), (7.8, 125), (1.5, 18)]
+        ],
+    )
+
+
+def test_weighted_receipt_reconciliation():
+    d = mixed_receipt()
+    lines, paid, details = rc.calculate(d, {"a", "b"}, "minimal")
+    assert paid == 3423 and sum(line["amount"] for line in lines) == -paid
+    assert details[0]["total"] == 1723 and details[2]["total"] == 482
+    assert not any(row.get("estimated") for row in details)
+    d.items[6].cents -= 63
+    issues = rc.checks(d, include_total=True)
+    assert issues[0]["item"] == 6 and "$2.72" in issues[0]["message"]
+    assert "$31.81" in issues[1]["message"] and "$0.63 short" in issues[2]["message"]
+    d.items[0].cents += 63
+    with pytest.raises(rc.HTTPException, match="Item 7"):
+        rc.calculate(d, {"a", "b"}, "minimal")
+
+
+def test_ambiguous_tax_uses_estimate_until_explicit_marker():
+    d = mixed_receipt()
+    d.items = d.items[:2]
+    for i in d.items:
+        i.cents = 100
+    d.adjustments = [rc.Adjustment(kind="tax", rate=5, cents=5)]
+    d.subtotal, d.total = 200, 205
+    _, _, rows = rc.calculate(d, {"a", "b"}, "minimal")
+    assert all(row["estimated"] for row in rows)
+    d.adjustments[0].tax_code = "A"
+    _, _, rows = rc.calculate(d, {"a", "b"}, "minimal")
+    assert [row["total"] for row in rows] == [105, 100]
+
+
+@pytest.mark.parametrize(
+    "outcome", ["correct", "429", "503", "invented", "unresolved", "no_consent"]
+)
+def test_one_arithmetic_recheck(service, outcome):
+    c = opened(service)
+    calls = []
+
+    def respond(req):
+        content = json.loads(req.content)["messages"][0]["content"]
+        d = mixed_receipt()
+        calls.append(content[1])
+        if len(calls) == 2:
+            assert calls[0] == calls[1] and "$0.63 short" in content[0]["text"]
+            if outcome in {"429", "503"}:
+                return httpx.Response(
+                    int(outcome), json={"error": {"type": "rate_limit"}}
+                )
+        if len(calls) == 1 or outcome in {"unresolved", "invented"}:
+            d.items[6].cents -= 63
+        if len(calls) == 2 and outcome == "invented":
+            d.items[6].unit_cents = None
+            d.subtotal = 3181
+            d.adjustments.append(rc.Adjustment(kind="fee", cents=63))
+        return httpx.Response(
+            200,
+            json=dict(
+                usage=dict(prompt_tokens=3, completion_tokens=4),
+                choices=[dict(message=dict(content=d.model_dump_json()))],
+            ),
+        )
+
+    service.api.http = httpx.Client(transport=httpx.MockTransport(respond))
+    r = c.post(
+        "/receipts/extract",
+        json=dict(pages=[page("red")], recheck=outcome != "no_consent"),
+    )
+    assert r.is_success, r.text
+    assert len(calls) == (1 if outcome == "no_consent" else 2)
+    assert r.json()["draft"]["items"][6]["cents"] == (
+        272 if outcome == "correct" else 209
+    )
+
+
+def test_migrate_learning_cache(tmp_path):
+    path = tmp_path / "old.sqlite"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "create table receipt_learning(product text primary key,category text,streak integer)"
+        )
+        db.execute(
+            "create table receipt_vote(target text,product text,category text,revision integer)"
+        )
+        db.execute("create index receipt_product on receipt_vote(product)")
+        db.executemany(
+            "insert into receipt_learning values(?, 'a',1)",
+            ((str(n),) for n in range(5002)),
+        )
+        db.executemany("insert into receipt_vote values(?,'0','a',1)", [("a",), ("b",)])
+    for _ in range(2):
+        store = Store(path)
+        assert store.run("select count(*) n from receipt_learning") == [dict(n=5000)]
+        assert store.run("select uses from receipt_learning where product='0'") == [
+            dict(uses=2)
+        ]
+        assert not store.run("select 1 from sqlite_master where name='receipt_vote'")
+        assert {
+            r["name"] for r in store.run("pragma table_info(receipt_learning)")
+        } == {"product", "category", "streak", "uses", "shared"}

@@ -17,8 +17,6 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS receipt_session(id TEXT PRIMARY KEY,started REAL,expires REAL,image TEXT);
 CREATE TABLE IF NOT EXISTS receipt_audit(id INTEGER PRIMARY KEY,target TEXT,version TEXT,merchant TEXT,account TEXT,totals TEXT,stamp REAL,operation TEXT);
 CREATE INDEX IF NOT EXISTS receipt_target ON receipt_audit(target,id);
-CREATE TABLE IF NOT EXISTS receipt_vote(target TEXT,product TEXT,category TEXT,revision INTEGER,PRIMARY KEY(target,product));
-CREATE INDEX IF NOT EXISTS receipt_product ON receipt_vote(product,revision DESC);
 CREATE TABLE IF NOT EXISTS receipt_basket(target TEXT PRIMARY KEY,content TEXT NOT NULL,numbered INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS basket_content ON receipt_basket(content);
 CREATE TABLE IF NOT EXISTS receipt_seen(fingerprint TEXT PRIMARY KEY,target TEXT);
@@ -153,6 +151,23 @@ class Store:
             db.execute(
                 "alter table receipt_session add column attempts integer not null default 0"
             )
+        if not db.execute(
+            "select 1 from pragma_table_info('receipt_learning') where name='uses'"
+        ).fetchone():
+            db.execute(
+                "alter table receipt_learning add column uses integer not null default 1"
+            )
+            db.execute(
+                "alter table receipt_learning add column shared integer not null default 0"
+            )
+        if db.execute(
+            "select 1 from sqlite_master where type='table' and name='receipt_vote'"
+        ).fetchone():
+            db.execute(
+                "update receipt_learning set uses=max(1,(select count(*) from receipt_vote v where v.product=receipt_learning.product))"
+            )
+            db.execute("drop table receipt_vote")
+        trim_learning(db)
         db.commit()
 
     def enqueue(self, mid):
@@ -747,3 +762,8 @@ DEFER = {"day": 86400, "two_days": 172800, "week": 604800, "statement": None}
 def sign(key, nonce, action):
     text = nonce + "." + action
     return text + "." + hmac.digest(key, text.encode(), "sha256").hex()
+
+
+def trim_learning(db):
+    db.execute("""delete from receipt_learning where product in (
+      select product from receipt_learning order by uses desc, streak desc, rowid desc limit -1 offset 5000)""")

@@ -190,6 +190,8 @@ function choose(x) {
   for (const b of $("matches").children)
     b.setAttribute("aria-pressed", String(b.dataset.id === x?.id));
   $("filters").open = !x;
+  if (draft && x && !draft.merchant.trim())
+    $("merchant").value = draft.merchant = x.merchant;
   if (draft) balance();
 }
 async function search(automatic = false) {
@@ -197,7 +199,11 @@ async function search(automatic = false) {
     ? {
         merchant: draft.merchant,
         date: draft.date,
-        amount: draft.total,
+        amount:
+          draft.total +
+          draft.adjustments
+            .filter((a) => a.kind === "payment")
+            .reduce((sum, a) => sum + a.cents, 0),
         account: $("account").value,
         automatic: true,
       }
@@ -269,6 +275,8 @@ function blank() {
 }
 const overrides = new WeakSet();
 const learningControls = new WeakMap();
+const categoryOverrides = new WeakSet();
+const autoCategories = new WeakSet();
 const suggestions = new WeakMap();
 function learningKey(item) {
   const normalized = (name) =>
@@ -318,6 +326,11 @@ function edit(data) {
   for (const item of draft.items) item.taxable ??= true;
   for (const id of ["merchant", "date", "number"]) $(id).value = draft[id];
   draft.date = $("date").value;
+  $("subtotal").value = draft.subtotal == null ? "" : dollars(draft.subtotal);
+  $("receiptDetails").open = false;
+  $("adjustmentPanel").open = false;
+  if (selected && !draft.merchant.trim())
+    $("merchant").value = draft.merchant = selected.merchant;
   $("total").value = draft.total ? dollars(draft.total) : "";
   $("editor").hidden = false;
   render();
@@ -355,7 +368,7 @@ $("extract").onclick = () =>
       throw Error("Review the prepared pages and confirm before sending.");
     if (draft && !confirm("Replace current edits with a new extraction?"))
       return;
-    const payload = { pages: pages() };
+    const payload = { pages: pages(), recheck: true };
     clearDraft();
     let r = await request("extract", payload);
     if (r.duplicate) {
@@ -427,7 +440,15 @@ function showItemTotals(details = []) {
     if (!detail) continue;
     const rows = [line("Price", detail.price)];
     for (const [kind, amount] of Object.entries(detail.adjustments)) {
-      if (amount || kind === "tax") rows.push(line(kinds[kind], amount));
+      if (amount || kind === "tax")
+        rows.push(
+          line(
+            kind === "tax" && detail.estimated
+              ? "Tax (estimated share)"
+              : kinds[kind],
+            amount,
+          ),
+        );
     }
     rows.push(line("Item total", detail.total));
     box.append(...rows);
@@ -457,6 +478,8 @@ function render() {
           : "Category"
         : "Select category",
       select(options(cats, "Choose…"), i.category, (v) => {
+        categoryOverrides.add(i);
+        autoCategories.delete(i);
         i.category = v;
         i.confidence = v ? "high" : "low";
         render();
@@ -475,7 +498,23 @@ function render() {
       ),
     );
     tax.className = "tax-option";
-    grid.append(category, tax);
+    grid.append(category);
+    const settings = el("details");
+    settings.append(el("summary", "Tax and learning options"), tax);
+    if (i.quantity != null || i.unit_cents != null) {
+      const qty = field(
+        i.quantity ?? "",
+        (v) => (i.quantity = v.trim() ? Number(v) : null),
+      );
+      qty.inputMode = "decimal";
+      grid.append(
+        label("Quantity or weight", qty),
+        label(
+          "Unit price ($)",
+          field(i.unit_cents, (v) => (i.unit_cents = v === 0 ? null : v), true),
+        ),
+      );
+    }
     const check = el("input");
     check.type = "checkbox";
     const hint = el("p", "", "learning-hint");
@@ -483,18 +522,18 @@ function render() {
     check.setAttribute("aria-describedby", hint.id);
     const scope = label("Learn across merchants ", check);
     scope.className = "check";
-    learningControls.set(i, { check, hint });
+    learningControls.set(i, { check, hint, category });
     check.onchange = () => {
       overrides.add(i);
       i.universal = check.checked;
       updateLearning(i);
       invalidate();
     };
+    settings.append(scope, hint);
     box.append(
       grid,
       el("div", "", "item-breakdown"),
-      scope,
-      hint,
+      settings,
       button("Remove item", () => {
         draft.items.splice(n, 1);
         for (const a of draft.adjustments) {
@@ -515,7 +554,9 @@ function render() {
         "Adjustment",
         select(kinds, a.kind, (v) => {
           a.kind = v;
-          balance();
+          a.rate = null;
+          a.tax_code = null;
+          render();
         }),
       ),
       label(
@@ -523,7 +564,14 @@ function render() {
         field(a.cents, (v) => (a.cents = v), true),
       ),
     );
-    const choices = { "": "Proportional" };
+    const choices = {
+      "":
+        a.kind === "tax"
+          ? a.rate
+            ? "Automatic · " + a.rate + "%"
+            : "Automatic"
+          : "Proportional",
+    };
     draft.items.forEach(
       (i, k) => (choices["i" + k] = "Item " + (k + 1) + " · " + i.name),
     );
@@ -561,22 +609,17 @@ $("adjust").onclick = () => {
   draft.adjustments.push({ kind: "tax", cents: 0, item: null, category: "" });
   render();
 };
-$("learn").onclick = () =>
-  run(async () => {
-    const result = await request("suggest", draft);
-    for (const [n, i] of draft.items.entries())
-      if (!i.category)
-        Object.assign(i, {
-          category: result.items[n].category,
-          confidence: result.items[n].confidence,
-        });
-    render();
-  });
 for (const id of ["merchant", "number", "date", "total"])
   $(id).oninput = () => {
     draft[id] = id === "total" ? cents($(id).value) : $(id).value;
     balance(id === "total");
   };
+$("subtotal").oninput = () => {
+  draft.subtotal = $("subtotal").value.trim()
+    ? cents($("subtotal").value)
+    : null;
+  balance();
+};
 $("notes").onchange = () => balance(false);
 let delay,
   sequence = 0;
@@ -585,7 +628,6 @@ function balance(reset = true) {
   clearTimeout(delay);
   sequence++;
   if (reset) {
-    $("confirmed").checked = false;
     $("overlapChecked").checked = false;
   }
   $("date").value = draft.date || selected?.date || "";
@@ -595,7 +637,10 @@ function balance(reset = true) {
       ? "Using the selected transaction date."
       : "Defaults to the transaction date once matched.";
   draft.items.forEach(updateLearning);
-  $("verify").hidden = !draft.adjustments.length;
+  $("adjustmentTitle").textContent = draft.adjustments.length
+    ? "Taxes and adjustments · " +
+      money(draft.adjustments.reduce((sum, a) => sum + a.cents, 0))
+    : "Add tax, discount or other adjustment";
   $("items").className = draft.adjustments.some(
     (a) => a.kind === "tax" && a.item === null && !a.category,
   )
@@ -658,12 +703,13 @@ function balance(reset = true) {
       }),
     );
   }
-  function updatePreview() {
+  function updatePreview(checks = []) {
     const box = $("blockers");
     const issues = [];
     function issue(message, target) {
       issues.push(
         button(message, () => {
+          if (target === "subtotal") $("receiptDetails").open = true;
           if (target === "match") $("filters").open = true;
           const field = typeof target === "string" ? $(target) : target;
           field.scrollIntoView({ block: "center" });
@@ -686,6 +732,7 @@ function balance(reset = true) {
       issue(label + " for item " + (missing + 1), $("items").children[missing]);
     }
     if (invalidAdjustment >= 0) {
+      $("adjustmentPanel").open = true;
       const a = draft.adjustments[invalidAdjustment];
       const label = !a.cents
         ? "Enter a nonzero amount"
@@ -697,6 +744,13 @@ function balance(reset = true) {
         $("adjustments").children[invalidAdjustment],
       );
     }
+    for (const check of checks)
+      issue(
+        check.message,
+        check.item == null
+          ? "subtotal"
+          : $("items").children[check.item].children[0].children[1].children[0],
+      );
     if (
       Number.isFinite(total) &&
       total !== paid &&
@@ -704,7 +758,10 @@ function balance(reset = true) {
       Number.isFinite(paid)
     )
       issue(
-        "Match the items and adjustments to the receipt total",
+        "Items and adjustments are " +
+          money(Math.abs(total - paid)) +
+          (total < paid ? " short" : " over") +
+          ". Check the item prices.",
         "difference",
       );
     if (selected && paid !== amount && Number.isFinite(paid))
@@ -714,11 +771,37 @@ function balance(reset = true) {
         "Check the repeated items and confirm below the totals",
         "overlapChecked",
       );
-    if (draft.adjustments.length && !$("confirmed").checked)
-      issue("Confirm the adjustments and allocations", "confirmed");
+    draft.items.forEach((i, n) => {
+      if (
+        (i.quantity != null &&
+          (!Number.isFinite(i.quantity) ||
+            i.quantity <= 0 ||
+            i.quantity > 1000000)) ||
+        !Number.isFinite(i.unit_cents ?? 0)
+      )
+        issue(
+          "Check quantity and unit price for item " + (n + 1),
+          $("items").children[n],
+        );
+    });
+    if (!Number.isFinite(draft.subtotal ?? 0))
+      issue("Check the printed subtotal", "subtotal");
+    const attention = $("attention");
+    attention.hidden = !issues.length;
+    attention.replaceChildren();
+    if (issues.length)
+      attention.append(
+        button(issues[0].textContent, () => issues[0].onclick()),
+      );
     box.hidden = !issues.length;
     box.replaceChildren(el("strong", "Before you can review"), ...issues);
     $("preview").disabled = !!issues.length;
+    if (!issues.length && selected && image) {
+      attention.hidden = false;
+      attention.append(
+        button("Review category totals", () => $("preview").click()),
+      );
+    }
   }
   updatePreview();
   $("balance").replaceChildren();
@@ -734,30 +817,61 @@ function balance(reset = true) {
       try {
         const r = await request("totals", draft);
         if (sequence === current) {
-          if (!busy && !proof) applyLearning(r.learning);
+          if (!busy && !proof && r.learning) {
+            let changed = false;
+            draft.items.forEach((item, n) => {
+              if (
+                categoryOverrides.has(item) ||
+                (item.category && !autoCategories.has(item))
+              )
+                return;
+              const key = r.learning[n]?.category;
+              const value = key && cats[key] ? key : "";
+              if (item.category === value) return;
+              item.category = value;
+              item.confidence = value ? "medium" : "low";
+              autoCategories.add(item);
+              const label = learningControls.get(item).category;
+              label.children[0].value = value;
+              label.firstChild.textContent = value
+                ? "Check suggestion"
+                : "Select category";
+              changed = true;
+            });
+            if (changed) {
+              balance(false);
+              return;
+            }
+            applyLearning(r.learning);
+          }
           showOverlaps(r.overlap);
-          updatePreview();
+          updatePreview(r.issues);
           showItemTotals(r.breakdown);
-          if (r.lines.length)
-            $("balance").replaceChildren(formatTotals(r.lines));
+          $("balance").hidden = true;
         }
       } catch (e) {
         if (sequence === current) {
           showItemTotals();
+          $("balance").hidden = false;
           $("balance").textContent = e.message;
+          $("preview").disabled = true;
+          $("attention").hidden = false;
+          $("attention").replaceChildren(
+            button(e.message, () => $("balance").scrollIntoView()),
+          );
         }
       }
     }, 250);
   } else showItemTotals();
 }
-$("overlapChecked").onchange = $("confirmed").onchange = () => balance(false);
+$("overlapChecked").onchange = () => balance(false);
 function proposal() {
   const { account, id, date, version } = selected;
   return {
     target: { account, id, date, version },
     draft: { ...draft, date: draft.date || selected.date },
     notes: $("notes").value,
-    confirmed: $("confirmed").checked,
+
     overlap_checked: $("overlapChecked").checked,
     fingerprint: image,
   };

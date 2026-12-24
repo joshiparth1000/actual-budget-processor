@@ -81,11 +81,12 @@
             <p>
               Remove sensitive details. Only the prepared pages shown above and
               your category names go to OpenAI through LiteLLM. The processor
-              keeps no original files.
+              keeps no original files. If the numbers disagree, one additional
+              paid extraction may run automatically.
             </p>
             <label class="check"
               ><input type="checkbox" id="consent" /> I reviewed all pages and
-              want to send them for extraction.</label
+              agree to extraction and one recheck if needed.</label
             >
             <button id="extract" class="primary">
               Extract items with GPT-5.4 Mini
@@ -113,66 +114,70 @@
         <section id="editor" hidden>
           <h2>Check the receipt</h2>
           <div class="grid">
-            <label>Merchant<input id="merchant" maxlength="160" /></label
-            ><label
-              >Receipt date (optional)<input type="date" id="date" /><span
-                class="date-hint"
-                id="dateHint"
-              ></span
-            ></label>
+            <label>Merchant<input id="merchant" maxlength="160" /></label>
             <label
-              >Receipt total ($)<input id="total" inputmode="decimal" /></label
-            ><label
-              >Receipt number (optional)<input id="number" maxlength="160"
+              >Receipt total ($)<input id="total" inputmode="decimal"
             /></label>
           </div>
+          <details id="receiptDetails">
+            <summary>Date, number and printed subtotal</summary>
+            <div class="grid">
+              <label
+                >Printed subtotal ($)<input
+                  id="subtotal"
+                  inputmode="decimal" /></label
+              ><label
+                >Receipt date (optional)<input type="date" id="date" /><span
+                  class="date-hint"
+                  id="dateHint"
+                ></span
+              ></label>
+              <label
+                >Receipt number (optional)<input id="number" maxlength="160"
+              /></label>
+            </div>
+          </details>
+          <div id="attention" aria-live="polite" hidden></div>
           <h3>Items</h3>
           <p>
-            Use negative amounts for returns. Check highlighted suggestions.
-            Choose a category for each unresolved item. Item totals include
-            allocated adjustments. Enter tax once under Adjustments.
-          </p>
-          <p>
-            Check each suggested learning setting. Checked items teach this
-            category for the same product name at other stores when you approve.
-            Uncheck to learn only at this store.
+            Check highlighted items. Tax is included in each item total. Use
+            negative amounts for returns.
           </p>
           <div id="items"></div>
           <div class="row">
-            <button id="add">Add item</button
-            ><button id="learn">Use learned categories</button>
+            <button id="add">Add item</button>
           </div>
-          <h3>Adjustments</h3>
-          <p>
-            Enter discounts and other payments as negative amounts. Use other
-            payment for a gift card. The receipt total includes tax, fees and
-            tips before other payments. Category-only adjustments go straight to
-            the category and are excluded from individual item totals.
-          </p>
-          <div id="adjustments"></div>
-          <button id="adjust">Add adjustment</button>
-          <p class="hint">
-            Adjustments update this draft as you type. Save the simulation after
-            reviewing the totals.
-          </p>
+          <details id="adjustmentPanel">
+            <summary id="adjustmentTitle">Taxes and adjustments</summary>
+            <p>
+              Enter discounts and other payments as negative amounts. Use other
+              payment for a gift card. The receipt total includes tax, fees and
+              tips before other payments. Category-only adjustments go straight
+              to the category and are excluded from individual item totals.
+            </p>
+            <div id="adjustments"></div>
+            <button id="adjust">Add adjustment</button>
+            <p class="hint">
+              Adjustments update this draft as you type. Save the simulation
+              after reviewing the totals.
+            </p>
+          </details>
           <div id="difference"></div>
           <p id="warning"></p>
           <label class="check" id="verifyOverlap" hidden>
             <input type="checkbox" id="overlapChecked" /> I checked the repeated
             items across pages and removed any duplicates.
           </label>
-          <label class="check" id="verify"
-            ><input type="checkbox" id="confirmed" /> I verified all adjustments
-            and allocations.</label
-          >
-          <h3>Notes</h3>
-          <select id="notes" aria-label="Note detail">
-            <option value="minimal">Minimal · no item details</option>
-            <option value="summary">Summary · product names</option>
-            <option value="detailed">Detailed · names and amounts</option>
-          </select>
-          <p>Notes are previewed only. Existing notes stay unchanged.</p>
-          <div id="balance"></div>
+          <details>
+            <summary>Note preview (optional)</summary>
+            <select id="notes" aria-label="Note detail">
+              <option value="minimal">Minimal · no item details</option>
+              <option value="summary">Summary · product names</option>
+              <option value="detailed">Detailed · names and amounts</option>
+            </select>
+            <p>Notes are previewed only. Existing notes stay unchanged.</p>
+          </details>
+          <div id="balance" role="alert" hidden></div>
           <div id="blockers" aria-live="polite" hidden></div>
           <button
             id="preview"

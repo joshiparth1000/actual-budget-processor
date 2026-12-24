@@ -171,7 +171,7 @@ def mount(app, s, wake):
         if row["purpose"] == "upload":
             return (
                 prefix
-                + f"""<h1>Compare statements</h1><p>Choose a bank account and upload your statement within 15 minutes.</p>
+                + f"""<h1>Compare statements</h1><p>Upload your statement within 15 minutes. Known OFX/QFX accounts are matched automatically.</p>
             <section><h2>Statement details</h2>
             <label>Account<select name="account"><option value="">Use previously confirmed OFX/QFX account</option>{options(refs["accounts"])}</select></label>
             <p class="hint">For CSV files, select an account. This confirms the account mapping.</p>
@@ -179,7 +179,7 @@ def mount(app, s, wake):
             <p class="hint">Choose up to five files under 1 MB each. CSV files need Date, Amount and Description columns. Use negative amounts for expenses.</p></section>
             <section><details><summary>Check a complete statement (optional)</summary>
             <div class="grid"><label>Start date<input type="date" name="start"></label><label>End date<input type="date" name="end"></label></div>
-            <label>Signed net total<input name="net"></label>
+            <label>Signed net total (optional)<input name="net" placeholder="Example -42.50"></label>
             <p class="hint">Enter both dates to flag unmatched entries. Add a total to verify the file.</p></details></section>
             <button class="primary">Compare with Actual</button></form>"""
             )
@@ -480,7 +480,7 @@ def edit_form(prefix, t, refs, live):
     <label>Amount<span class="amount"><b aria-hidden="true">$</b><input name="amount" required inputmode="decimal" pattern="[0-9]{{1,10}}([.][0-9]{{1,2}})?" title="Enter a positive amount with up to two decimal places" value="{amount}"></span></label>
     <label>Date<input name="date" type="date" required value="{day}"></label></div>
     <label>Category<select name="category"><option value="">Uncategorized</option>{choices}</select></label>
-    <label>Notes (optional)<input name="notes" maxlength="500" value="{escape(t.get("user_notes") or "")}" placeholder="Add a note"></label>
+    <details {"open" if t.get("user_notes") else ""}><summary>Notes (optional)</summary><label>Notes<input name="notes" maxlength="500" value="{escape(t.get("user_notes") or "")}" placeholder="Add a note"></label></details>
     </section><button class="primary">{"Approve changes" if live else "Approve changes · Dry run"}</button>
     <p class="hint">To leave this transaction pending, close this tab without approving.</p></form>"""
     )

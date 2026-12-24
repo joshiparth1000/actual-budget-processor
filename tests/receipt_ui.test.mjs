@@ -131,15 +131,18 @@ test("interrupted mask blocks extraction and page changes clear draft and select
   assert.equal(calls, 1);
   assert.equal($("editor").hidden, false);
   const first = $("items").children[0];
-  const scope = first.children[2].children[0];
+  const scope = first.children[2].children[2].children[0];
   assert.equal(scope.checked, true);
-  assert.equal($("items").children[1].children[2].children[0].checked, false);
-  assert.match(first.children[3].textContent, /Suggested on/);
+  assert.equal(
+    $("items").children[1].children[2].children[2].children[0].checked,
+    false,
+  );
+  assert.match(first.children[2].children[3].textContent, /Suggested on/);
   scope.checked = false;
   scope.onchange();
   $("notes").onchange();
   assert.equal(scope.checked, false);
-  assert.match(first.children[3].textContent, /Your choice/);
+  assert.match(first.children[2].children[3].textContent, /Your choice/);
   assert.equal($("preview").disabled, true);
   assert.match($("blockers").children[1].textContent, /repeated items/);
   $("overlapChecked").checked = true;
@@ -161,7 +164,7 @@ test("duplicate clears unrelated match", async () => {
   assert.match($("status").textContent, /original transaction/);
 });
 
-test("balanced adjustments use the matched date, retain confirmation, default tax to yes", async () => {
+test("balanced adjustments use the matched date, skip redundant confirmation, default tax to yes", async () => {
   await $("search").onclick();
   $("matches").children[0].onclick();
   $("manual").onclick();
@@ -178,7 +181,7 @@ test("balanced adjustments use the matched date, retain confirmation, default ta
   assert.equal($("items").className, "");
   $("adjust").onclick();
   assert.equal($("items").className, "with-tax");
-  const tax = $("items").children[0].children[0].children[3].children[0];
+  const tax = $("items").children[0].children[2].children[1].children[0];
   assert.equal(tax.value, "yes");
   tax.value = "no";
   tax.onchange();
@@ -187,21 +190,17 @@ test("balanced adjustments use the matched date, retain confirmation, default ta
     "0.34",
   );
   change($("date"), "");
-  $("confirmed").checked = true;
-  $("confirmed").onchange();
   assert.equal($("preview").disabled, false);
   assert.equal($("date").value, purchase.date);
   assert.match($("dateHint").textContent, /selected transaction/);
   change($("date"), "2025-12-29");
   assert.equal($("date").value, "2025-12-29");
   $("notes").onchange();
-  assert.equal($("confirmed").checked, true);
   assert.equal($("preview").disabled, false);
   assert.equal($("blockers").hidden, true);
   $("adjust").onclick();
-  assert.equal($("confirmed").checked, false);
   assert.equal(
-    $("items").children[0].children[0].children[3].children[0].value,
+    $("items").children[0].children[2].children[1].children[0].value,
     "no",
   );
   assert.match($("blockers").children[1].textContent, /nonzero/);

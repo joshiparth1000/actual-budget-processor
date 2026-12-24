@@ -14,7 +14,9 @@ from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from .log import log, ref
+from .reconciliation import checks, tax_groups
 from .rules import ZONE, protected
+from .store import trim_learning
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, max_length=160)]
 Cents = Annotated[int, Field(ge=-100_000_000, le=100_000_000)]
@@ -32,9 +34,14 @@ class Item(Record):
     confidence: Literal["high", "medium", "low"] = "low"
     page: int = Field(default=1, ge=1, le=5)
     universal: bool = False
+    quantity: float | None = Field(default=None, gt=0, le=1000000)
+    unit_cents: Cents | None = None
+    tax_code: Text | None = None
 
 
 class Adjustment(Record):
+    rate: float | None = Field(default=None, gt=0, le=100)
+    tax_code: Text | None = None
     kind: Literal["discount", "tax", "tip", "fee", "membership", "payment", "other"]
     cents: Cents
     category: Text = ""
@@ -45,6 +52,7 @@ class Draft(Record):
     merchant: Text = ""
     date: Text = ""
     number: Text = ""
+    subtotal: Cents | None = None
     total: Cents = 0
     currency: Text = "USD"
     items: list[Item] = Field(default_factory=list, max_length=100)
@@ -70,7 +78,6 @@ class Proposal(Record):
     target: Target
     draft: Draft
     notes: Literal["minimal", "summary", "detailed"] = "minimal"
-    confirmed: bool = False
     overlap_checked: bool = False
     revision: bool = False
     distinct_purchase: bool = False
@@ -238,6 +245,8 @@ def calculate(d, cats, notes, *, draft=False):
             norm(d.merchant) and d.total > 0, "Enter the merchant and receipt total."
         )
         date.fromisoformat(d.date)
+        if issues := checks(d):
+            require(False, issues[0]["message"])
     values = []
     breakdown = [dict(price=i.cents, adjustments=defaultdict(int)) for i in d.items]
     groups = defaultdict(list)
@@ -252,7 +261,13 @@ def calculate(d, cats, notes, *, draft=False):
         )
         values.append(i.cents)
         groups[i.category].append(i)
-    for a in sorted(d.adjustments, key=allocation_order):
+    tax_base = None
+    for index, a in sorted(
+        enumerate(d.adjustments), key=lambda pair: allocation_order(pair[1])
+    ):
+        if a.kind == "tax" and tax_base is None:
+            tax_base = values.copy()
+            scopes = tax_groups(d, tax_base)
         require(
             a.cents and not (a.category and a.item is not None),
             "Choose one allocation per adjustment.",
@@ -273,10 +288,20 @@ def calculate(d, cats, notes, *, draft=False):
                 a.kind not in ("membership", "other"),
                 "Choose a category for fees or corrections.",
             )
-            weights = [
-                max(0, v) if a.kind != "tax" or d.items[n].taxable is not False else 0
-                for n, v in enumerate(values)
-            ]
+            if a.kind == "tax":
+                scope = scopes.get(index)
+                weights = [
+                    max(0, v)
+                    if d.items[n].taxable is not False and (scope is None or n in scope)
+                    else 0
+                    for n, v in enumerate(tax_base)
+                ]
+                if scope is None:
+                    for detail, weight in zip(breakdown, weights, strict=True):
+                        if weight:
+                            detail["estimated"] = True
+            else:
+                weights = [max(0, v) for v in values]
             for n, part in enumerate(allocate(a.cents, weights)):
                 values[n] += part
                 breakdown[n]["adjustments"][a.kind] += part
@@ -342,14 +367,7 @@ COMMON_PRODUCT = re.compile(
 def learning_choices(s, d):
     """Read-only defaults for the form. Only the final checkbox affects learn()."""
     keys = [(product(s, d.merchant, i.name), product(s, "", i.name)) for i in d.items]
-    history = defaultdict(set)
-    revisions = defaultdict(set)
-    for row in s.store.run(
-        "select product,category,revision from receipt_vote where product in (select value from json_each(?))",
-        (json.dumps(sorted({key for pair in keys for key in pair})),),
-    ):
-        history[row["product"]].add(row["category"])
-        revisions[row["product"]].add(row["revision"])
+    known = category_cache(s, keys)
     choices = defaultdict(set)
     for item, (_, shared) in zip(d.items, keys, strict=True):
         choices[shared].add(item.category)
@@ -361,11 +379,17 @@ def learning_choices(s, d):
             reason = "Enter the merchant, item and category first."
         elif item.cents <= 0:
             reason = "Keep returns specific to this store."
-        elif len(choices[shared] | history[shared] | history[local]) > 1:
+        elif (
+            len(
+                choices[shared]
+                | {known[key]["category"] for key in (local, shared) if key in known}
+            )
+            > 1
+        ):
             reason = "Category choices differ for this name."
-        elif revisions[local] and max(revisions[local]) not in revisions[shared]:
+        elif local != shared and local in known and not known[local]["shared"]:
             reason = "Previously learned for this store only."
-        elif history[shared]:
+        elif shared in known:
             enabled = True
             reason = "Previously shared with this category."
         elif COMMON_PRODUCT.fullmatch(name.upper()):
@@ -373,21 +397,32 @@ def learning_choices(s, d):
             reason = "Recognizable product name."
         else:
             reason = "This name may be specific to this store."
-        result.append(dict(enabled=enabled, reason=reason))
+        match = known.get(local) or known.get(shared)
+        result.append(
+            dict(
+                enabled=enabled,
+                reason=reason,
+                category=match["category"] if match else "",
+            )
+        )
     return result
 
 
-def suggest(s, d, cats):
-    merchants = (d.merchant, "") if norm(d.merchant) else ("",)
-    products = [tuple(product(s, m, i.name) for m in merchants) for i in d.items]
+def category_cache(s, products):
     keys = {key for row in products for key in row}
-    known = {
+    return {
         r["product"]: r
         for r in s.store.run(
             "select * from receipt_learning where product in (select value from json_each(?))",
             (json.dumps(sorted(keys)),),
         )
     }
+
+
+def suggest(s, d, cats):
+    merchants = (d.merchant, "") if norm(d.merchant) else ("",)
+    products = [tuple(product(s, m, i.name) for m in merchants) for i in d.items]
+    known = category_cache(s, products)
     for i, row in zip(d.items, products, strict=True):
         if i.category not in cats or i.confidence == "low":
             i.category = ""
@@ -400,43 +435,31 @@ def suggest(s, d, cats):
                 break
 
 
-def learn(db, s, d, target, revision):
-    """One active vote per purchase and product. Rebuild only affected streaks."""
-    affected = {
-        row[0]
-        for row in db.execute(
-            "select product from receipt_vote where target=?", (target,)
-        )
-    }
-    db.execute("delete from receipt_vote where target=?", (target,))
-    votes = defaultdict(set)
+def learn(db, s, d, *, revision=False):
+    """Keep a bounded category cache with no purchase references."""
     require(norm(d.merchant), "Check the merchant name.")
+    choices = defaultdict(set)
+    share = {}
     for i in d.items:
-        votes[product(s, d.merchant, i.name)].add(i.category)
-        if i.universal:
-            votes[product(s, "", i.name)].add(i.category)
-    for key, cats in votes.items():
-        # Conflicting choices break a streak without guessing a category.
-        category = next(iter(cats)) if len(cats) == 1 else None
+        key = product(s, d.merchant, i.name)
+        choices[key].add(i.category)
+        share[key] = share.get(key, True) and i.universal
+    for i in d.items:
+        local = product(s, d.merchant, i.name)
+        if share[local]:
+            choices[product(s, "", i.name)].update(choices[local])
+    for key, cats in choices.items():
+        if len(cats) != 1:
+            db.execute("delete from receipt_learning where product=?", (key,))
+            continue
         db.execute(
-            "insert into receipt_vote values(?,?,?,?)",
-            (target, key, category, revision),
+            """insert into receipt_learning(product,category,streak,uses,shared) values(?,?,1,1,?)
+            on conflict(product) do update set
+            streak=case when category=excluded.category then min(3,streak+?) else 1 end,
+            uses=min(1000000,uses+?), category=excluded.category,shared=excluded.shared""",
+            (key, next(iter(cats)), share.get(key, False), not revision, not revision),
         )
-    for key in affected | votes.keys():
-        db.execute("delete from receipt_learning where product=?", (key,))
-        rows = db.execute(
-            "select category from receipt_vote where product=? order by revision desc limit 3",
-            (key,),
-        ).fetchall()
-        if rows and (category := rows[0][0]):
-            streak = 1
-            for row in rows[1:]:
-                if row[0] != category:
-                    break
-                streak += 1
-            db.execute(
-                "insert into receipt_learning values(?,?,?)", (key, category, streak)
-            )
+    trim_learning(db)
 
 
 def plan(s, p, refs, session):
@@ -471,9 +494,6 @@ def plan(s, p, refs, session):
     require(
         paid == -x["amount"],
         "The amount must match the posted charge. Explain any difference first.",
-    )
-    require(
-        not d.adjustments or p.confirmed, "Confirm the adjustments before proceeding."
     )
     require(
         p.overlap_checked or not overlaps(d.items),
@@ -598,7 +618,7 @@ def plan(s, p, refs, session):
                 409,
             )
         totals = json.dumps([{k: r[k] for k in ("category", "amount")} for r in lines])
-        audit = db.execute(
+        db.execute(
             "insert into receipt_audit(target,version,merchant,account,totals,stamp,operation) values(?,?,?,?,?,?,?)",
             (
                 t.id,
@@ -610,7 +630,7 @@ def plan(s, p, refs, session):
                 kind,
             ),
         )
-        learn(db, s, d, t.id, audit.lastrowid)
+        learn(db, s, d, revision=bool(previous))
     log(
         "receipt_simulated", target_ref=ref(t.id), operation=kind, categories=len(lines)
     )

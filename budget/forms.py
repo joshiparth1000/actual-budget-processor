@@ -181,7 +181,7 @@ def render(s, token):
         if count < 2
         else f'<button type="button" id="bulk">Select {count} eligible imports</button>'
     )
-    return f"""<h1>{escape(title)}</h1>{dry}<p>Choose an action for each item. Save within 15 minutes. {follow_up(group)}</p>
+    return f"""<h1>{escape(title)}</h1>{dry}<p>Choose only the items you want to act on. The rest stay pending. Save within 15 minutes. {follow_up(group)}</p>
     <form method="post" action="/access/submit?review=1">
     <input type="hidden" name="session" value="{session}">{bulk}{"".join(fields)}
     <footer><button class="primary">Save selections</button></footer></form>"""

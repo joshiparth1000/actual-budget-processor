@@ -432,6 +432,7 @@ header small {
 #balance:empty {
   display: none;
 }
+#attention,
 #blockers {
   margin: 12px 0;
   padding: 14px;
@@ -439,6 +440,7 @@ header small {
   background: #fff1cb;
   color: #754604;
 }
+#attention button,
 #blockers button {
   text-align: left;
   background: white;
