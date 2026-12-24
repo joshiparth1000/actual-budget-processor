@@ -428,3 +428,27 @@ header small {
     min-height: 44px;
   }
 }
+#items:not(.with-tax) .tax-option,
+#balance:empty {
+  display: none;
+}
+#blockers {
+  margin: 12px 0;
+  padding: 14px;
+  border-radius: 12px;
+  background: #fff1cb;
+  color: #754604;
+}
+#blockers button {
+  text-align: left;
+  background: white;
+  border-color: #e5cc98;
+  font-weight: 500;
+}
+#difference .pair:last-child {
+  border: 0;
+  font-weight: 700;
+}
+#editor :is(input, select, button, #items, #adjustments, #difference) {
+  scroll-margin-top: 95px;
+}

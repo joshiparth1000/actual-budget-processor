@@ -261,7 +261,7 @@ function blank() {
     name: "",
     cents: 0,
     category: "",
-    taxable: null,
+    taxable: true,
     confidence: "low",
     page: 1,
     universal: false,
@@ -269,6 +269,7 @@ function blank() {
 }
 function edit(data) {
   draft = data;
+  for (const item of draft.items) item.taxable ??= true;
   for (const id of ["merchant", "date", "number"]) $(id).value = draft[id];
   $("total").value = draft.total ? dollars(draft.total) : "";
   $("editor").hidden = false;
@@ -390,26 +391,25 @@ function render() {
       }),
     );
     if (i.confidence !== "high") category.className = "checkme";
-    grid.append(
-      category,
-      label(
-        "Taxable",
-        select(
-          { "": "Unknown", yes: "Yes", no: "No" },
-          i.taxable === null ? "" : i.taxable ? "yes" : "no",
-          (v) => {
-            i.taxable = v ? v === "yes" : null;
-            balance();
-          },
-        ),
+    const tax = label(
+      "Include in sales tax",
+      select(
+        { yes: "Yes", no: "No" },
+        i.taxable === false ? "no" : "yes",
+        (v) => {
+          i.taxable = v === "yes";
+          balance();
+        },
       ),
     );
+    tax.className = "tax-option";
+    grid.append(category, tax);
     const check = el("input");
     check.type = "checkbox";
     check.checked = i.universal;
     check.onchange = () => {
       i.universal = check.checked;
-      balance();
+      balance(false);
     };
     box.append(
       grid,
@@ -490,9 +490,9 @@ $("learn").onclick = () =>
 for (const id of ["merchant", "number", "date", "total"])
   $(id).oninput = () => {
     draft[id] = id === "total" ? cents($(id).value) : $(id).value;
-    balance();
+    balance(id === "total");
   };
-$("notes").onchange = () => balance();
+$("notes").onchange = () => balance(false);
 let delay,
   sequence = 0;
 function balance(reset = true) {
@@ -504,9 +504,22 @@ function balance(reset = true) {
     $("overlapChecked").checked = false;
   }
   $("verify").hidden = !draft.adjustments.length;
-  const missing = draft.items.filter(
+  $("items").className = draft.adjustments.some(
+    (a) => a.kind === "tax" && a.item === null && !a.category,
+  )
+    ? "with-tax"
+    : "";
+  const missing = draft.items.findIndex(
     (i) => !cats[i.category] || !i.name.trim() || !i.cents,
-  ).length;
+  );
+  const invalidAdjustment = draft.adjustments.findIndex(
+    (a) =>
+      !a.cents ||
+      (["payment", "discount"].includes(a.kind) && a.cents > 0) ||
+      (["membership", "other"].includes(a.kind) &&
+        !a.category &&
+        a.item === null),
+  );
   const total = [...draft.items, ...draft.adjustments].reduce(
     (v, i) => v + i.cents,
     0,
@@ -519,18 +532,22 @@ function balance(reset = true) {
   const amount = selected?.amount;
   const gap = amount - paid;
   const box = $("difference");
-  box.textContent = Number.isFinite(total)
-    ? "Allocated " +
-      money(total) +
-      " · " +
-      (selected
-        ? "Posted " + money(amount) + " · Difference " + money(amount - total)
-        : "Select a transaction") +
-      (total !== paid ? " · Receipt difference " + money(paid - total) : "") +
-      " · " +
-      missing +
-      " incomplete items"
-    : "Check amounts.";
+  const line = (title, value) => {
+    const row = el("div", "", "pair");
+    row.append(
+      el("span", title),
+      el("strong", Number.isFinite(value) ? money(value) : "—"),
+    );
+    return row;
+  };
+  box.replaceChildren(
+    line("Receipt total", draft.total),
+    line("Allocated", total),
+    line("Posted charge", amount),
+  );
+  if (paid !== draft.total) box.append(line("After other payments", paid));
+  if (total !== paid) box.append(line("Receipt difference", paid - total));
+  if (selected) box.append(line("Difference", amount - total));
   if (
     selected &&
     gap > 0 &&
@@ -558,25 +575,76 @@ function balance(reset = true) {
     );
   }
   function updatePreview() {
-    $("preview").disabled =
-      !selected ||
-      !!missing ||
-      !draft.items.length ||
-      total !== amount ||
-      total !== paid ||
-      !draft.date ||
-      !draft.merchant ||
-      (!$("verifyOverlap").hidden && !$("overlapChecked").checked) ||
-      (!!draft.adjustments.length && !$("confirmed").checked);
+    const box = $("blockers");
+    const issues = [];
+    function issue(message, target) {
+      issues.push(
+        button(message, () => {
+          if (target === "match") $("filters").open = true;
+          const field = typeof target === "string" ? $(target) : target;
+          field.scrollIntoView({ block: "center" });
+          field.focus({ preventScroll: true });
+        }),
+      );
+    }
+    if (!selected) issue("Select a posted transaction", "match");
+    if (!draft.merchant.trim()) issue("Enter the merchant", "merchant");
+    if (!$("date").value) issue("Enter the purchase date", "date");
+    if (!(draft.total > 0)) issue("Enter a valid receipt total", "total");
+    if (!draft.items.length) issue("Add at least one item", "add");
+    if (missing >= 0) {
+      const i = draft.items[missing];
+      const label = !i.name.trim()
+        ? "Enter a name"
+        : !i.cents
+          ? "Check the amount"
+          : "Choose a category";
+      issue(label + " for item " + (missing + 1), $("items").children[missing]);
+    }
+    if (invalidAdjustment >= 0) {
+      const a = draft.adjustments[invalidAdjustment];
+      const label = !a.cents
+        ? "Enter a nonzero amount"
+        : a.kind === "discount" || a.kind === "payment"
+          ? "Enter a negative amount"
+          : "Choose an item or category";
+      issue(
+        label + " for adjustment " + (invalidAdjustment + 1),
+        $("adjustments").children[invalidAdjustment],
+      );
+    }
+    if (
+      Number.isFinite(total) &&
+      total !== paid &&
+      draft.total > 0 &&
+      Number.isFinite(paid)
+    )
+      issue(
+        "Match the items and adjustments to the receipt total",
+        "difference",
+      );
+    if (selected && paid !== amount && Number.isFinite(paid))
+      issue("Match the receipt after payments to the posted charge", "total");
+    if (!$("verifyOverlap").hidden && !$("overlapChecked").checked)
+      issue(
+        "Check the repeated items and confirm below the totals",
+        "overlapChecked",
+      );
+    if (draft.adjustments.length && !$("confirmed").checked)
+      issue("Confirm the adjustments and allocations", "confirmed");
+    box.hidden = !issues.length;
+    box.replaceChildren(el("strong", "Before you can review"), ...issues);
+    $("preview").disabled = !!issues.length;
   }
   updatePreview();
   $("balance").replaceChildren();
   if (
-    !missing &&
+    missing < 0 &&
+    invalidAdjustment < 0 &&
     draft.items.length &&
     total === paid &&
-    draft.date &&
-    draft.merchant
+    $("date").value &&
+    draft.merchant.trim()
   ) {
     const current = sequence;
     delay = setTimeout(async () => {

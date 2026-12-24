@@ -64,6 +64,8 @@ Receipt approval only simulates the split. It never creates a transaction or wri
 
 Page changes discard the current draft. Finish all masks and crops before sending. Check repeated items across pages before approval. The processor applies item discounts before basket discounts, then tax, fees, membership, tips, other adjustments and other payments. Proportional allocations use the running item balances and distribute rounding cents in a consistent order.
 
+Adjustments update the temporary draft automatically. Include in sales tax appears for proportional sales tax and defaults to Yes unless an item was explicitly marked No. Check any repeated items and confirm the adjustments. Follow any prompts above Review category totals, then choose Approve simulation to save the category totals.
+
 Set `RECEIPT_MODE=dry-run` with the scheduler enabled to serve the page. The default is disabled. Configure `RECEIPT_LITELLM_KEY` from a separate Kubernetes Secret restricted to the `receipt-vision` alias (GPT-5.4 Mini). The proxy enforces the spending limit externally. Extraction can incur costs even in dry run. The processor only posts to `/chat/completions` under `LITELLM_URL`. It handles structured budget or quota errors and HTTP 429 without automatic retries. A 502, 503 or 504 gets one retry. Monthly call and estimated cost metrics are for monitoring only.
 
 For local browser testing, run `npm ci --omit=optional --ignore-scripts` in `budget/receipt_ui`. Docker includes the required browser assets.

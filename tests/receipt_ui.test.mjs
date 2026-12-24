@@ -91,7 +91,8 @@ globalThis.fetch = async (url) => {
             adjustments: [],
           },
         };
-  } else throw Error("Unexpected request " + url);
+  } else if (url.endsWith("/totals")) data = { overlap: [], lines: [] };
+  else throw Error("Unexpected request " + url);
   return { ok: true, status: 200, json: async () => data };
 };
 await import("../budget/receipt_ui/receipt.js");
@@ -126,6 +127,7 @@ test("interrupted mask blocks extraction and page changes clear draft and select
   assert.equal(calls, 1);
   assert.equal($("editor").hidden, false);
   assert.equal($("preview").disabled, true);
+  assert.match($("blockers").children[1].textContent, /repeated items/);
   $("overlapChecked").checked = true;
   $("overlapChecked").onchange();
   assert.equal($("preview").disabled, false);
@@ -143,4 +145,48 @@ test("duplicate clears unrelated match", async () => {
   assert.equal($("matches").children[0]["aria-pressed"], "false");
   assert.equal($("editor").hidden, true);
   assert.match($("status").textContent, /original transaction/);
+});
+
+test("balanced adjustments explain missing date, retain confirmation, default tax to yes", async () => {
+  await $("search").onclick();
+  $("matches").children[0].onclick();
+  $("manual").onclick();
+  const grid = $("items").children[0].children[0];
+  function change(field, value) {
+    field.value = value;
+    field.oninput();
+  }
+  change(grid.children[0].children[0], "Tea");
+  change(grid.children[1].children[0], "12.00");
+  const category = grid.children[2].children[0];
+  category.value = "food";
+  category.onchange();
+  assert.equal($("items").className, "");
+  $("adjust").onclick();
+  assert.equal($("items").className, "with-tax");
+  const tax = $("items").children[0].children[0].children[3].children[0];
+  assert.equal(tax.value, "yes");
+  tax.value = "no";
+  tax.onchange();
+  change(
+    $("adjustments").children[0].children[0].children[1].children[0],
+    "0.34",
+  );
+  change($("date"), "");
+  $("confirmed").checked = true;
+  $("confirmed").onchange();
+  assert.equal($("preview").disabled, true);
+  assert.match($("blockers").children[1].textContent, /purchase date/);
+  change($("date"), purchase.date);
+  $("notes").onchange();
+  assert.equal($("confirmed").checked, true);
+  assert.equal($("preview").disabled, false);
+  assert.equal($("blockers").hidden, true);
+  $("adjust").onclick();
+  assert.equal($("confirmed").checked, false);
+  assert.equal(
+    $("items").children[0].children[0].children[3].children[0].value,
+    "no",
+  );
+  assert.match($("blockers").children[1].textContent, /nonzero/);
 });

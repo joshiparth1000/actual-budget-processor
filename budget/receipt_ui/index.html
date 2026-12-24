@@ -121,11 +121,6 @@
               >Receipt number (optional)<input id="number" maxlength="160"
             /></label>
           </div>
-          <p id="warning"></p>
-          <label class="check" id="verifyOverlap" hidden>
-            <input type="checkbox" id="overlapChecked" /> I checked the repeated
-            items across pages and removed any duplicates.
-          </label>
           <h3>Items</h3>
           <p>
             Use negative amounts for returns. Check highlighted suggestions.
@@ -144,7 +139,16 @@
           </p>
           <div id="adjustments"></div>
           <button id="adjust">Add adjustment</button>
+          <p class="hint">
+            Adjustments update this draft as you type. Save the simulation after
+            reviewing the totals.
+          </p>
           <div id="difference"></div>
+          <p id="warning"></p>
+          <label class="check" id="verifyOverlap" hidden>
+            <input type="checkbox" id="overlapChecked" /> I checked the repeated
+            items across pages and removed any duplicates.
+          </label>
           <label class="check" id="verify"
             ><input type="checkbox" id="confirmed" /> I verified all adjustments
             and allocations.</label
@@ -157,7 +161,15 @@
           </select>
           <p>Notes are previewed only. Existing notes stay unchanged.</p>
           <div id="balance"></div>
-          <button id="preview" class="primary">Review category totals</button>
+          <div id="blockers" aria-live="polite" hidden></div>
+          <button
+            id="preview"
+            aria-describedby="blockers"
+            disabled
+            class="primary"
+          >
+            Review category totals
+          </button>
         </section>
         <section id="final" hidden>
           <h2>Review simulation</h2>
