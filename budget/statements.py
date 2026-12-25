@@ -29,25 +29,185 @@ def day(value):
     raise ValueError("Invalid date")
 
 
-def parse(filename, data):
-    text = data.decode("utf-8-sig")
+class StatementError(ValueError):
+    """Safe to display. Never include uploaded values."""
+
+
+# Match column roles independently of their order, the bank and extra columns.
+COLUMNS = {
+    "date": (
+        "Transaction Date",
+        "Trans Date",
+        "Txn Date",
+        "Purchase Date",
+        "Date",
+        "Posted Date",
+        "Post Date",
+        "Posting Date",
+        "Booking Date",
+    ),
+    "description": (
+        "Description",
+        "Transaction Description",
+        "Payee",
+        "Merchant",
+        "Merchant Name",
+        "Narrative",
+        "Details",
+        "Memo",
+    ),
+    "amount": (
+        "Amount",
+        "Transaction Amount",
+        "Signed Amount",
+        "Net Amount",
+        "Amount USD",
+    ),
+    "debit": (
+        "Debit",
+        "Debits",
+        "Debit Amount",
+        "Withdrawal",
+        "Withdrawals",
+        "Money Out",
+        "Outflow",
+    ),
+    "credit": (
+        "Credit",
+        "Credits",
+        "Credit Amount",
+        "Deposit",
+        "Deposits",
+        "Money In",
+        "Inflow",
+    ),
+}
+
+
+def header_key(text):
+    return re.sub(r"[^a-z0-9]", "", text.casefold())
+
+
+class ColumnChoice(StatementError):
+    def __init__(self, headers, selected):
+        super().__init__("Choose the CSV columns and compare again.")
+        self.headers = headers
+        self.selected = selected
+
+
+def resolve_columns(headers, mapping):
+    keys = [header_key(h) for h in headers]
+    if not 3 <= len(keys) <= 128 or any(len(h) > 180 for h in headers):
+        raise StatementError(
+            "Check the CSV header. Use 3 to 128 columns separated by commas, tabs, semicolons or pipes."
+        )
+    selected = {}
+    ambiguous = False
+    for role, aliases in COLUMNS.items():
+        indices = [
+            i
+            for alias in aliases
+            for i, key in enumerate(keys)
+            if key == header_key(alias)
+        ]
+        if indices:
+            selected[role] = indices[0]
+            if keys.count(keys[indices[0]]) > 1 or (
+                role in ("amount", "debit", "credit") and len(indices) > 1
+            ):
+                ambiguous = True
+    if mapping:
+        selected = {k: int(v) for k, v in mapping.items() if k in COLUMNS and v != ""}
+        if any(not 0 <= i < len(headers) for i in selected.values()):
+            raise StatementError("Choose valid CSV columns.")
+    valid = set(selected) in (
+        {"date", "description", "amount"},
+        {"date", "description", "debit", "credit"},
+    )
+    if (mapping is None and (ambiguous or not valid)) or mapping == {}:
+        raise ColumnChoice(headers, selected)
+    if not valid or len(set(selected.values())) != len(selected):
+        raise StatementError(
+            "Choose different columns for date, description and either Amount or both Debit and Credit."
+        )
+    if keys.count("fitid") > 1:
+        raise StatementError("CSV has duplicate FITID columns.")
+    if "fitid" in keys and keys.index("fitid") not in selected.values():
+        selected["fitid"] = keys.index("fitid")
+    return selected
+
+
+def csv_lines(text, mapping):
+    first = text.lstrip("\r\n").partition("\n")[0]
+    delimiter = max(
+        ",;\t|", key=lambda c: len(next(csv.reader([first], delimiter=c), []))
+    )
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+    try:
+        headers = next((r for r in reader if r), [])
+        columns = resolve_columns(headers, mapping)
+        split = "amount" not in columns
+        reverse = mapping and mapping.get("reverse") == "yes"
+        if split and reverse:
+            raise StatementError(
+                "Use the spending sign option only with a single Amount column."
+            )
+        count = 0
+        for fields in reader:
+            if not fields:
+                continue
+            count += 1
+            if count > 3000:
+                raise StatementError(
+                    "Choose a statement with at most 3,000 transactions."
+                )
+            location = f"CSV row {reader.line_num}"
+            if len(fields) != len(headers):
+                raise StatementError(f"{location} has the wrong number of columns.")
+            row = {role: fields[i].strip() for role, i in columns.items()}
+            name = row["description"]
+            if not norm(name) or len(name) > 250:
+                raise StatementError(
+                    f"{location} needs a description of up to 250 characters."
+                )
+            try:
+                when = day(row["date"])
+            except ValueError as exc:
+                raise StatementError(
+                    f"{location} needs a date in YYYY-MM-DD or MM/DD/YYYY format."
+                ) from exc
+            try:
+                if split:
+                    debit, credit = (
+                        cents(row[k]) if row[k] else 0 for k in ("debit", "credit")
+                    )
+                    if min(debit, credit) < 0 or bool(debit) == bool(credit):
+                        raise ValueError
+                    amount = credit - debit
+                else:
+                    amount = cents(row["amount"]) * (-1 if reverse else 1)
+            except ValueError as exc:
+                hint = (
+                    "one positive value in either Debit or Credit"
+                    if split
+                    else "a signed Amount"
+                )
+                raise StatementError(
+                    f"{location} needs {hint} with at most two decimal places."
+                ) from exc
+            yield when, amount, name, row.get("fitid", "")
+    except csv.Error as exc:
+        raise StatementError(f"Check CSV quoting near row {reader.line_num}.") from exc
+
+
+def parse(filename, data, mapping=None):
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise StatementError("Save the statement as UTF-8 and try again.") from exc
     result = []
     if filename.lower().endswith(".csv"):
-        reader = csv.DictReader(io.StringIO(text), strict=True)
-        reader.fieldnames = [x.strip().lower() for x in reader.fieldnames or []]
-        if len(set(reader.fieldnames)) != len(reader.fieldnames):
-            raise ValueError
-        for r in reader:
-            if None in r or None in r.values():
-                raise ValueError
-            result.append(
-                (
-                    day(r.get("transaction date") or r["date"]),
-                    cents(r["amount"]),
-                    r.get("description") or r["payee"],
-                    r.get("fitid", ""),
-                )
-            )
+        result = list(csv_lines(text, mapping))
     elif filename.lower().endswith((".ofx", ".qfx")):
         if re.search(r"<!DOCTYPE|<!ENTITY", text, re.I):
             raise ValueError

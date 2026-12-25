@@ -320,3 +320,83 @@ def test_mobile_edit(review, direction, expected):
             f"style-src 'nonce-{nonce}'" in response.headers["Content-Security-Policy"]
         )
         assert response.headers["Cache-Control"] == "no-store"
+
+
+def test_split_statement_csv():
+    data = b"Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\r\n2025-02-01,2025-02-03,0000,Example,Other,12.34,\r\n2025-02-02,2025-02-04,0000,Payment,Payment,,45.67\r\n"
+    rows = statements.parse("bank.csv", data)
+    assert [(d.isoformat(), amt, name, ref) for d, amt, name, ref in rows] == [
+        ("2025-02-01", -1234, "Example", ""),
+        ("2025-02-02", 4567, "Payment", ""),
+    ]
+
+
+@pytest.mark.parametrize("sep", [",", ";", "\t", "|"])
+def test_csv_aliases(sep):
+    data = (
+        sep.join(["Money_In", "Merchant Name", "Money-Out", "Txn Date"])
+        + "\n"
+        + sep.join(["0", '"Store, Inc."', "45.67", "02/03/2025"])
+    )
+    assert statements.parse("sample.CSV", data.encode("utf-8-sig"))[0][1:] == (
+        -4567,
+        "Store, Inc.",
+        "",
+    )
+
+
+@pytest.mark.parametrize("values", ["1,2", ",", "-1,", "x,", "0,0"])
+def test_invalid_split_row(values):
+    with pytest.raises(statements.StatementError, match="row 2"):
+        statements.parse(
+            "a.csv", f"Date,Payee,Debit,Credit\n2025-01-01,Example,{values}".encode()
+        )
+
+
+def test_csv_picker_and_retry(review, monkeypatch):
+    import httpx
+
+    s, c = review
+    c.post("/upload")
+    data = {"session": redeem(c, link(s)), "account": "a"}
+    files = {
+        "files": (
+            "bank.csv",
+            b"Day,Vendor,Value,<script>\n2025-01-01,Store,10.00,extra\n",
+        )
+    }
+
+    def send():
+        return c.post("/access/submit", data=data, files=files)
+
+    r = send()
+    assert (
+        r.status_code == 422
+        and 'name="csv0_date"' in r.text
+        and "&lt;script&gt;" in r.text
+    )
+    data.update(
+        csv0_date="0", csv0_description="1", csv0_amount="2", csv0_reverse="yes"
+    )
+    with monkeypatch.context() as m:
+
+        def offline(*args):
+            raise httpx.ConnectError("offline")
+
+        m.setattr(s.api, "lookup", offline)
+        r = send()
+        assert r.status_code == 503 and "Nothing was saved" in r.text
+    assert not s.store.run("select 1 from statement_file")
+    r = send()
+    assert r.status_code == 200 and "-10.00" in r.text
+    assert not s.api.writes
+
+
+def test_ambiguous_columns():
+    csv = b"Date,Payee,Amount,Debit,Credit\n2025-01-01,Example,1,1,"
+    with pytest.raises(statements.ColumnChoice):
+        statements.parse("test.csv", csv)
+    with pytest.raises(statements.StatementError, match="different columns"):
+        statements.parse(
+            "test.csv", csv, {"date": "0", "description": "0", "amount": "2"}
+        )

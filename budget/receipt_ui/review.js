@@ -25,10 +25,19 @@ async function send(path, body, opening = false) {
     const result = doc.getElementById("content");
     if (!result) throw new Error("Unexpected response");
     if (!response.ok && !opening && response.status !== 410) {
+      const mappings = content.querySelector("#mappings");
+      if (mappings) {
+        for (const panel of result.querySelectorAll("[data-columns]")) {
+          mappings.querySelector("#" + panel.id)?.remove();
+          mappings.append(panel);
+        }
+      }
       showError(
         result.querySelector("p")?.textContent ||
           "Check the form and try again.",
       );
+      if (mappings?.children.length)
+        mappings.scrollIntoView({ block: "start" });
       return;
     }
     content.replaceChildren(...result.childNodes);
@@ -42,13 +51,19 @@ async function send(path, body, opening = false) {
     showError(
       opening
         ? "Unable to open the review. Try the latest link from your email."
-        : "We couldn’t confirm the result. Check the transaction before submitting again.",
+        : body.has("files")
+          ? "The comparison response was interrupted. Check for a review email before retrying."
+          : "We couldn’t confirm the result. Check the transaction before submitting again.",
     );
   } finally {
     content.removeAttribute("aria-busy");
     if (button) button.disabled = false;
   }
 }
+content.addEventListener("change", (event) => {
+  if (["files", "manual_csv"].includes(event.target.name))
+    content.querySelector("#mappings")?.replaceChildren();
+});
 content.addEventListener("click", (event) => {
   if (event.target.id === "bulk")
     content

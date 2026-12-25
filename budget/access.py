@@ -11,6 +11,7 @@ import time
 from contextlib import closing
 from datetime import timedelta
 
+import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
@@ -117,6 +118,26 @@ def options(values, selected=None):
     )
 
 
+def column_picker(index, choice):
+    prefix = f"csv{index}_"
+
+    def select(role, label):
+        choices = "".join(
+            f'<option value="{i}" {"selected" if choice.selected.get(role) == i else ""}>{i + 1} · {html.escape(name)}</option>'
+            for i, name in enumerate(choice.headers)
+        )
+        return f'<label>{label}<select name="{prefix}{role}"><option value="">Unused</option>{choices}</select></label>'
+
+    return f"""<section id="columns-{index}" data-columns>
+        <h2>Choose columns for file {index + 1}</h2>
+        <p>Use the purchase date and merchant description. Select one signed amount or both money columns. Leave unused columns blank.</p>
+        <div class="grid">{select("date", "Date")}{select("description", "Description")}</div>
+        {select("amount", "Signed amount")}
+        <label class="check"><input type="checkbox" name="{prefix}reverse" value="yes">Spending is positive in the signed amount column</label>
+        <div class="grid">{select("debit", "Debit (money out)")}{select("credit", "Credit (money in)")}</div>
+        </section>"""
+
+
 def mount(app, s, wake):
     store = s.store
     origin = s.api.env["PUBLIC_URL"].rstrip("/")
@@ -160,16 +181,23 @@ def mount(app, s, wake):
         if not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
             raise HTTPException(410)
         now = time.time()
-        refs = (
-            s.api.references()
-            if store.run(
-                "select 1 from access where hash=? and purpose in ('upload','edit') and session is null and expires>?",
-                (digest(token), now),
-            )
-            else None
+        links = store.run(
+            "select purpose from access where hash=? and purpose in ('upload','edit') and session is null and expires>?",
+            (digest(token), now),
         )
-        if not refs:
+        if not links:
             raise HTTPException(410)
+        try:
+            refs = (
+                {"accounts": s.api.actual("/accounts")}
+                if links[0]["purpose"] == "upload"
+                else s.api.references()
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                503, "Could not reach Actual. Reopen the email link to retry."
+            ) from exc
+        now = time.time()
         session = secrets.token_urlsafe(32)
         now = time.time()
         store.run(
@@ -186,7 +214,8 @@ def mount(app, s, wake):
             <label>Account<select name="account"><option value="">Use previously confirmed OFX/QFX account</option>{options(refs["accounts"])}</select></label>
             <p class="hint">For CSV files, select an account. This confirms the account mapping.</p>
             <label>Statement files<input required multiple type="file" name="files" accept=".csv,.ofx,.qfx"></label>
-            <p class="hint">Choose up to five files under 1 MB each. CSV files need Date, Amount and Description columns. Use negative amounts for expenses.</p></section>
+            <p class="hint">Choose up to five files under 1 MB each. CSV columns are detected automatically. Spending should be negative in a single amount column or positive in a debit column.</p>
+            <label class="check"><input type="checkbox" name="manual_csv">Choose CSV columns or change the spending sign</label></section><div id="mappings"></div>
             <section><details><summary>Check a complete statement (optional)</summary>
             <div class="grid"><label>Start date<input type="date" name="start"></label><label>End date<input type="date" name="end"></label></div>
             <label>Signed net total (optional)<input name="net" placeholder="Example -42.50"></label>
@@ -204,7 +233,7 @@ def mount(app, s, wake):
                     raise HTTPException(400)
                 return await run_in_threadpool(forms.save, s, dict(form), wake)
         guard(request, 5100000)
-        async with request.form(max_files=5, max_fields=8, max_part_size=2048) as form:
+        async with request.form(max_files=5, max_fields=36, max_part_size=2048) as form:
             session = form.get("session", "")
             if not isinstance(session, str):
                 raise HTTPException(400)
@@ -217,7 +246,21 @@ def mount(app, s, wake):
                     for f in form.getlist("files"):
                         if not getattr(f, "filename", None) or f.size > 1000000:
                             raise ValueError
-                        files.append((f.filename, await f.read()))
+                        prefix = f"csv{len(files)}_"
+                        mapping = {
+                            k.removeprefix(prefix): v
+                            for k, v in form.items()
+                            if k.startswith(prefix)
+                        }
+                        if any(not isinstance(v, str) for v in mapping.values()):
+                            raise ValueError
+                        files.append(
+                            (
+                                f.filename,
+                                await f.read(),
+                                mapping if mapping or form.get("manual_csv") else None,
+                            )
+                        )
                     return await run_in_threadpool(
                         report,
                         session,
@@ -232,24 +275,22 @@ def mount(app, s, wake):
                 ):
                     raise ValueError
                 return await run_in_threadpool(edit, row, session, form)
+            except statements.StatementError as exc:
+                raise HTTPException(422, str(exc)) from exc
             except (ValueError, KeyError, csv.Error, OverflowError) as exc:
                 raise HTTPException(
                     422, "Check the fields or statement format and try again."
                 ) from exc
 
     def report(session, account, files, start, end, net):
-        accounts = {
-            a["id"]: a["name"]
-            for a in s.api.references()["accounts"]
-            if not a.get("closed")
-        }
         if not files:
             raise ValueError
         all_identified = True
         lines = []
         hashes = set()
         account_ids = set()
-        for name, data in files:
+        pickers = []
+        for index, (name, data, mapping) in enumerate(files):
             fingerprint = hashlib.sha256(data).digest()
             if fingerprint in hashes:
                 continue
@@ -271,13 +312,32 @@ def mount(app, s, wake):
                     raise ValueError
             else:
                 all_identified = False
-            lines.extend(statements.parse(name, data))
+            try:
+                lines.extend(statements.parse(name, data, mapping))
+            except statements.ColumnChoice as choice:
+                pickers.append(column_picker(index, choice))
+        if pickers:
+            return HTMLResponse(
+                "Choose the CSV columns below and compare again." + "".join(pickers),
+                422,
+            )
         binding = next(iter(account_ids), None)
         mapped = store.run(
             "select account from statement_account where binding=?", (binding,)
         )
         if mapped and all_identified and not account:
             account = mapped[0]["account"]
+        try:
+            accounts = {
+                a["id"]: a["name"]
+                for a in s.api.actual("/accounts")
+                if not a.get("closed")
+            }
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                503,
+                "Could not load accounts from Actual. Nothing was saved. Try Compare with Actual again.",
+            ) from exc
         if account not in accounts or (mapped and mapped[0]["account"] != account):
             raise HTTPException(422, "Select the correct account for these files.")
         account_name = accounts[account]
@@ -295,11 +355,17 @@ def mount(app, s, wake):
                 raise ValueError
             complete = (first.isoformat(), last.isoformat())
             days.extend([first, last])
-        ledger = s.api.lookup(
-            account,
-            (min(days) - timedelta(days=3)).isoformat(),
-            (max(days) + timedelta(days=3)).isoformat(),
-        )
+        try:
+            ledger = s.api.lookup(
+                account,
+                (min(days) - timedelta(days=3)).isoformat(),
+                (max(days) + timedelta(days=3)).isoformat(),
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                503,
+                "Could not load transactions from Actual. Nothing was saved. Try Compare with Actual again.",
+            ) from exc
         ledger = [x for x in ledger if x.get("account") == account]
         comparison = list(statements.matches(lines, ledger))
         results = [status for status, _ in comparison]
