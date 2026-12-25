@@ -818,3 +818,50 @@ def test_statement_priority_and_payment():
     assert list(statements.compare([lines[0]._replace(bank_id="wrong")], [entry])) == [
         "Conflicting bank identifiers"
     ]
+
+
+def test_truncated_adjustment(review):
+    from budget import actions
+
+    s, c = review
+    entry = dict(
+        id="one",
+        account="a",
+        date="2026-01-01",
+        amount=-1200,
+        imported_payee="SQ *Example Downtown P",
+    )
+    s.api.existing = [entry]
+    data = b"Transaction Date,Posted Date,Description,Amount\n2026-01-02,2026-01-03,SQ *Example Downtown PHX -,-14\n"
+    page = statement_page(s, c, data)
+    assert "Possible amount adjustment" in page and "Update amount" in page
+    assert 'value="correct" selected>Update amount' in page
+    assert "Preselected — Update amount (1)" in page
+    assert "Different transactions" in page and 'value="add"' not in page
+    session, fields = choices(page)
+    p = json.loads(
+        s.store.run("select payload from proposal where kind='correction'")[0][
+            "payload"
+        ]
+    )
+    assert actions.apply_statement(s, "correction", p) == "simulated"
+    s.api.existing.append(dict(entry, id="two"))
+    assert actions.apply_statement(s, "correction", p) == "conflict"
+    lines = statements.parse("sample.csv", data)
+    assert list(statements.compare(lines, s.api.existing)) == ["Ambiguous"]
+    assert list(
+        statements.compare(
+            lines, [dict(entry, imported_payee="SQ *Example Downtown NY")]
+        )
+    ) == ["No match"]
+    assert list(statements.compare(lines, [dict(entry, date="2026-01-07")])) == [
+        "No match"
+    ]
+    response = c.post(
+        "/access/submit?review=1", data={"session": session, fields[0]: "different"}
+    )
+    assert response.status_code == 200
+    assert s.store.run("select state from proposal where decision='different'") == [
+        dict(state="ignored")
+    ]
+    assert not s.api.writes

@@ -22,7 +22,8 @@ CHOICES = {
     },
     "missing": {"add": "Import", "keep": "Keep Actual", "later": "Defer"},
     "correction": {
-        "correct": "Approve correction",
+        "correct": "Update amount",
+        "different": "Different transactions",
         "keep": "Keep Actual",
         "later": "Defer",
     },
@@ -72,9 +73,12 @@ def decide(s, token, action):
 
 
 def record(db, row, action, now):
-    state = {"alias": "ignored", "keep": "ignored", "later": row["state"]}.get(
-        action, "queued"
-    )
+    state = {
+        "different": "ignored",
+        "alias": "ignored",
+        "keep": "ignored",
+        "later": row["state"],
+    }.get(action, "queued")
     db.execute(
         """update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=?,
         payload=case when state='inline' then json_set(payload,'$.inline',1) else payload end where id=?""",

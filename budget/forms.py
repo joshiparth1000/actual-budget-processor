@@ -314,6 +314,7 @@ def choice_form(rows, session, *, inline=False):
     fields = []
     count = 0
     recommended = 0
+    updates = 0
     for row in rows.values():
         p = json.loads(row["payload"])
         eligible = row["kind"] == "missing" and p.get("bank_id")
@@ -326,11 +327,22 @@ def choice_form(rows, session, *, inline=False):
                 "later": "Defer for 7 days",
                 "discard": "Discard from review",
             }
+        default = None
+        if (
+            inline
+            and row["kind"] == "correction"
+            and p.get("target")
+            and p.get("before") is not None
+        ):
+            default = "correct"
+            updates += 1
         if inline and row["kind"] == "investigate" and p.get("alias_payee"):
-            recommended += bool(p.get("recommend_alias"))
+            if p.get("recommend_alias"):
+                default = "alias"
+                recommended += 1
             choices = {"alias": "Same merchant · remember", **choices}
         options = "".join(
-            f'<option value="{a}"{" selected" if a == "alias" and p.get("recommend_alias") else ""}>{label}</option>'
+            f'<option value="{a}"{" selected" if a == default else ""}>{label}</option>'
             for a, label in choices.items()
         )
         label = escape(p["label"])
@@ -353,12 +365,17 @@ def choice_form(rows, session, *, inline=False):
         )
         body = f"""<div class="grid"><label>Find a transaction<input id="find-row" type="search" placeholder="Merchant, date or amount"></label>
         <label>Show<select id="row-filter"><option value="">All discrepancies ({len(rows)})</option>{filters}</select></label></div>
-        <p class="hint">A dash means no confirmed counterpart. Reviewed leaves Actual unchanged.</p>
+        <p class="hint">A dash means no confirmed counterpart. Reviewed leaves Actual unchanged. Different transactions dismisses the pairing without importing or editing either entry.</p>
         <table class="reconcile"><thead><tr><th>Transaction</th><th>Statement</th><th>Actual</th><th>Difference</th><th>Action</th></tr></thead><tbody>{body}</tbody></table>
         <p hidden id="no-rows">No matching discrepancies. Try another search or filter.</p>"""
-    if recommended:
+    if updates or recommended:
+        summary = " · ".join(
+            f"{label} ({size})"
+            for label, size in (("Update amount", updates), ("Remember", recommended))
+            if size
+        )
         body = (
-            f"<p><strong>Remember is preselected on {recommended} rows.</strong> Check these choices before saving. Select Leave pending to skip a row. Save includes filtered rows.</p>"
+            f"<p><strong>Preselected — {summary}</strong></p><p>Check these choices before saving. Choose Leave pending to skip a row. Save includes filtered rows.</p>"
             + body
         )
     bulk = (

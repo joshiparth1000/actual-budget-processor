@@ -291,6 +291,7 @@ def matches(lines, ledger, *, aliases=None):
     ids = defaultdict(list)
     amounts = defaultdict(list)
     names = defaultdict(list)
+    imported = {}
     days = {}
     labels = {}
     used = set()
@@ -303,7 +304,8 @@ def matches(lines, ledger, *, aliases=None):
             used.add(x["id"])
         ids[bank_identity(x.get("imported_id"))].append(i)
         amounts[x["amount"]].append(i)
-        names[norm(x.get("imported_payee"))].append(i)
+        imported[i] = norm(x.get("imported_payee"))
+        names[imported[i].replace(" ", "")[:12]].append(i)
         days[i] = date.fromisoformat(x["date"])
         labels[i] = [
             (norm(n), merchant_key(n))
@@ -388,15 +390,25 @@ def matches(lines, ledger, *, aliases=None):
         results[j] = ("Conflicting bank identifiers" if conflict else "Matched", x)
         reserved.add(i)
     corrections = defaultdict(list)
+    contested = set()
     for j, line in enumerate(lines):
         if results[j][0] != "No match":
             continue
+        name = norm(line.name)
+        compact = name.replace(" ", "")
         candidates = [
             i
-            for i in names.get(norm(line.name), ())
+            for i in names.get(compact[:12], ())
             if i not in reserved
             and line.near(days[i])
             and ledger[i]["amount"] != line.amount
+            and (
+                name == imported[i]
+                or (
+                    len(compact) >= 12
+                    and compatible(compact, imported[i].replace(" ", ""))
+                )
+            )
         ]
         if not candidates:
             continue
@@ -405,8 +417,10 @@ def matches(lines, ledger, *, aliases=None):
             i not in reserved and line.near(days[i]) for i in amounts[line.amount]
         ):
             corrections[candidates[0]].append(j)
+        else:
+            contested.update(candidates)
     for i, group in corrections.items():
-        if len(group) != 1:
+        if i in contested or len(group) != 1:
             continue
         j = group[0]
         other = bank_identity(ledger[i].get("imported_id"))
@@ -603,6 +617,12 @@ def discrepancies(
                 )
                 payload["suggestion"] = (
                     f"Possible merchant name difference. Actual has {payee} on {other['date']} for the same amount. {advice} Saving Remember applies this name to {payee} on this account in future comparisons."
+                )
+        if kind == "correction":
+            payload["reason"] = "Possible amount adjustment"
+            if target.get("imported_payee"):
+                payload["suggestion"] = (
+                    f"Actual lists {target['imported_payee']}. " + payload["suggestion"]
                 )
         payload["label"] = label
         yield (
