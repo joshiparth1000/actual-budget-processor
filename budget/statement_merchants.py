@@ -24,6 +24,15 @@ def merchant_key(name):
     return text.replace(" ", "")
 
 
+def location_base(name):
+    """Keep the full merchant before an explicit location, never an arbitrary prefix."""
+    base, _, place = norm(name).partition(" AT ")
+    if not place or not re.search("[A-Z]", place):
+        return None
+    key = merchant_key(base)
+    return key if len(key) >= 8 else None
+
+
 def compatible(a, b):
     if not a or not b:
         return False

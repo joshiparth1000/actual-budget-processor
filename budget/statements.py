@@ -11,7 +11,12 @@ from itertools import combinations
 from typing import NamedTuple
 
 from .rules import norm, protected
-from .statement_merchants import compatible, merchant_key, repeated_aliases
+from .statement_merchants import (
+    compatible,
+    location_base,
+    merchant_key,
+    repeated_aliases,
+)
 
 WINDOW_DAYS = 3
 
@@ -333,6 +338,8 @@ def matches(lines, ledger, *, aliases=None):
             continue
         name = norm(line.name)
         key = merchant_key(name)
+        base = location_base(name)
+        branches = []
         payment = line.amount > 0 and re.search(
             r"\b(AUTOPAY|AUTO PAY|PYMT|CARD PAYMENT|PAYMENT THANK YOU)\b", name
         )
@@ -358,6 +365,10 @@ def matches(lines, ledger, *, aliases=None):
                 tier = 0
             elif aliases.get(name) and aliases[name] == x.get("payee"):
                 tier = 1
+            elif base and any(base == k for _, k in labels[i]):
+                if not x.get("transfer_id") and i not in reserved:
+                    branches.append(i)
+                continue
             elif any(compatible(key, k) for _, k in labels[i]):
                 tier = 2
             elif payment and x.get("transfer_id"):
@@ -377,6 +388,11 @@ def matches(lines, ledger, *, aliases=None):
                 best, winner = score, i
             elif score == best:
                 winner = None
+        if branches and results[j][0] == "No match":
+            results[j] = ("Ambiguous", None)
+            if len(branches) == 1 and days[branches[0]] in (line.date, line.posted):
+                # An explicit merchant match always outranks a location inference.
+                claims[branches[0]].append(((WINDOW_DAYS + 1, 0, 0), j))
         if winner is not None:
             claims[winner].append((best, j))
     for i, group in claims.items():

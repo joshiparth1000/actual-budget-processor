@@ -420,3 +420,32 @@ def test_changed_recipient_rejected(tmp_path):
     token = sign(s.key, nonce, "approved")
     assert not s.store.decide(s.key, token, "different@example.org")
     assert s.store.decide(s.key, token, s.api.env["REVIEW_TO"])
+
+
+def test_location_suffix_matching():
+    line = statements.Line(
+        TODAY, -1500, "1234 Example Market AT Plaza", "", TODAY + timedelta(days=2)
+    )
+    entry = dict(ledger(TODAY), id="one", imported_payee="Example Market")
+    assert list(statements.compare([line], [entry])) == ["Matched"]
+    posted = dict(entry, id="two", date=line.posted.isoformat())
+    assert list(statements.compare([line], [posted])) == ["Matched"]
+    assert list(statements.compare([line], [entry, posted])) == ["Ambiguous"]
+    assert list(statements.compare([line, line], [entry])) == ["Ambiguous", "Ambiguous"]
+    assert list(statements.compare([line], [dict(entry, imported_id="other")])) == [
+        "Matched"
+    ]
+    assert list(
+        statements.compare(
+            [line._replace(bank_id="ref")], [dict(entry, imported_id="other")]
+        )
+    ) == ["Conflicting bank identifiers"]
+    for change in (
+        dict(amount=-1450),
+        dict(imported_payee="Example"),
+        dict(transfer_id="t"),
+        dict(date=(TODAY + timedelta(days=1)).isoformat()),
+    ):
+        assert list(statements.compare([line], [dict(entry, **change)])) != ["Matched"]
+    exact = line._replace(name="Example Market")
+    assert list(statements.compare([line, exact], [entry])) == ["Ambiguous", "Matched"]
