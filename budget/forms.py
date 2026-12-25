@@ -319,7 +319,11 @@ def choice_form(rows, session, *, inline=False):
         count += bool(eligible)
         choices = actions.CHOICES[row["kind"]]
         if inline:
-            choices = {**choices, "later": "Defer for 7 days"}
+            choices = {
+                **choices,
+                "later": "Defer for 7 days",
+                "discard": "Discard from review",
+            }
         options = "".join(
             f'<option value="{a}">{label}</option>' for a, label in choices.items()
         )
@@ -362,6 +366,26 @@ def choice_form(rows, session, *, inline=False):
 
 
 STATEMENT_PENDING = """kind in ('missing','correction','investigate') and state in ('pending','inline') and due<=unixepoch()"""
+
+
+def discard_snapshot(db, s, session):
+    rows = db.execute(
+        f"select id,version,kind,state from proposal where {STATEMENT_PENDING} order by id"
+    ).fetchall()
+    proof = session_hash(
+        s, "discard/" + session + "/" + json.dumps([tuple(r) for r in rows])
+    )
+    return rows, proof
+
+
+def discard_rows(db, rows):
+    # Keep version tombstones so old decisions cannot apply to a new comparison.
+    db.executemany(
+        """update proposal set state='superseded',payload='{}',version=version+1,
+        issued=null,due=0,attempts=0,decision=null,decided=null where id=? and version=?
+        and state in ('pending','inline') and kind in ('missing','correction','investigate')""",
+        [(row["id"], row["version"]) for row in rows],
+    )
 
 
 def statement_review(db, s, ids=None):
@@ -434,7 +458,10 @@ def save(s, data, wake):
             if (
                 not field.startswith("pick_")
                 or not row
-                or action not in actions.CHOICES[row["kind"]]
+                or (
+                    action not in actions.CHOICES[row["kind"]]
+                    and not (inline and action == "discard")
+                )
             ):
                 return HTMLResponse(
                     "Nothing saved. An item changed or a choice was invalid. Leave changed items pending and try again.",
@@ -447,8 +474,11 @@ def save(s, data, wake):
                 "Choose at least one action to save. Leave the page to resume later.",
             )
         now = time.time()
+        discarded = [row for row, action in selected if action == "discard"]
+        discard_rows(db, discarded)
         for row, action in selected:
-            actions.record(db, row, action, now)
+            if action != "discard":
+                actions.record(db, row, action, now)
         if inline:
             remaining = pending(db, form[1], inline=True)
             next_form = inline_form(db, s, remaining)
@@ -457,7 +487,7 @@ def save(s, data, wake):
         db.execute("delete from review_form where id=?", (form[0],))
     for row, action in selected:
         log("proposal_decided", kind=row["kind"], action=action)
-    if wake and selected:
+    if wake and len(selected) > len(discarded):
         try:
             wake()
         except Exception as exc:
@@ -466,7 +496,14 @@ def save(s, data, wake):
     if inline:
         deferred = sum(action == "later" for _, action in selected)
         note = f"<p>{deferred} deferred for 7 days.</p>" if deferred else ""
-        return f"<h2>Decisions saved · {len(selected)}</h2>{dry}{note}" + (
+        if discarded:
+            note += f"<p>Discarded {len(discarded)} from review. Comparing the file again can bring them back.</p>"
+        title = (
+            f"Decisions saved · {len(selected) - len(discarded)}"
+            if len(selected) > len(discarded)
+            else "Review updated"
+        )
+        return f"<h2>{title}</h2>{dry}{note}" + (
             next_form or "<p>No more items to review in this comparison.</p>"
         )
     note = follow_up(group) if len(rows) > len(selected) else ""

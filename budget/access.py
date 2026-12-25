@@ -206,13 +206,17 @@ def mount(app, s, wake):
         row = check(store, session)
         prefix = f'<form method="post" action="/access/submit" enctype="multipart/form-data"><input type="hidden" name="session" value="{session}">'
         if row["purpose"] == "upload":
-            count = store.run(
-                f"select count(*) n from proposal where {forms.STATEMENT_PENDING}"
-            )[0]["n"]
+            with closing(store.connect()) as db:
+                pending, proof = forms.discard_snapshot(db, s, session)
+            count = len(pending)
             resume = (
                 (
                     prefix
-                    + f'<section><h2>Unfinished statement review</h2><input type="hidden" name="resume" value="1"><button>Resume review · {count} pending</button></section></form>'
+                    + f"""<section id="unfinished"><h2>Unfinished statement review</h2>
+                <input type="hidden" name="resume" value="1">
+                <div class="row"><button>Resume review · {count} pending</button>
+                <button type="submit" id="discard-pending" value="{proof}" data-count="{count}">Discard all pending</button></div>
+                <p class="hint">Discard clears pending discrepancies across all accounts. Saved decisions and Actual stay unchanged. Compare a file again to start over.</p></section></form>"""
                 )
                 if count
                 else ""
@@ -253,6 +257,10 @@ def mount(app, s, wake):
             row = await run_in_threadpool(check, store, session)
             try:
                 if row["purpose"] == "upload":
+                    if "discard" in form:
+                        return await run_in_threadpool(
+                            discard_pending, session, form["discard"]
+                        )
                     if form.get("resume") == "1":
                         return await run_in_threadpool(resume_statement, session)
                     if not isinstance(form.get("account"), str):
@@ -296,6 +304,29 @@ def mount(app, s, wake):
                 raise HTTPException(
                     422, "Check the fields or statement format and try again."
                 ) from exc
+
+    def discard_pending(session, proof):
+        with closing(store.connect()) as db, db:
+            db.execute("begin immediate")
+            if not db.execute(
+                "select 1 from access where purpose='upload' and session=? and expires>?",
+                (digest(session), time.time()),
+            ).fetchone():
+                raise HTTPException(410)
+            rows, expected = forms.discard_snapshot(db, s, session)
+            if (
+                not rows
+                or not isinstance(proof, str)
+                or not proof.isascii()
+                or not hmac.compare_digest(expected, proof)
+            ):
+                raise HTTPException(
+                    409,
+                    "Pending items changed. Resume review to check the current list.",
+                )
+            forms.discard_rows(db, rows)
+        log("statement_review_discarded", count=len(rows))
+        return f'<section id="discarded" role="status">Discarded {len(rows)} pending items. You can upload a statement below.</section>'
 
     def resume_statement(session):
         with closing(store.connect()) as db, db:

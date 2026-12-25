@@ -656,3 +656,81 @@ def test_variance_does_not_suggest_already_matched_entry(review):
     )
     assert "already paired" in page and "Possible merchant name difference" not in page
     assert 'value="add"' not in page
+
+
+def discard_form(s, c):
+    s.store.run("update access set created=0")
+    page = c.post("/access", data={"token": issue(s.store, "upload")}).text
+    return dict(
+        session=choices(page)[0],
+        discard=re.search('id="discard-pending" value="([^"]+)"', page)[1],
+    )
+
+
+def test_discard_all_keeps_upload_and_invalidates_earlier_forms(review):
+    from budget import actions
+
+    s, c = review
+    data = b"Date,Description,Amount\n2026-01-01,Sample,-40\n2026-01-03,Example,-20\n"
+    session, fields = choices(statement_page(s, c, data))
+    actions.offer(s.store, "schedule", "schedule", dict(label="unrelated"))
+    s.store.run(
+        "insert into proposal(id,kind,payload,state,due) values('future','missing','{}','inline',unixepoch()+86400)"
+    )
+    s.store.run(
+        "insert into proposal(id,kind,payload,state) values('saved','missing','{}','queued')"
+    )
+    form = discard_form(s, c)
+    assert c.post("/access/submit", data=dict(form, discard="bad")).status_code == 409
+    response = c.post("/access/submit", data=form)
+    assert "Discarded 2 pending" in response.text
+    assert c.post("/access/submit", data=form).status_code == 409
+    assert (
+        len(
+            s.store.run(
+                "select id from proposal where state='superseded' and payload='{}'"
+            )
+        )
+        == 2
+    )
+    assert [
+        r["state"]
+        for r in s.store.run(
+            "select state from proposal where id in ('future','saved','schedule') order by id"
+        )
+    ] == ["inline", "queued", "pending"]
+    fresh = c.post(
+        "/access/submit",
+        data=dict(session=form["session"], account="a"),
+        files={"files": ("a.csv", data)},
+    )
+    assert fresh.is_success and set(choices(fresh.text)[1]) == set(fields)
+    assert (
+        c.post(
+            "/access/submit?review=1", data={"session": session, fields[0]: "add"}
+        ).status_code
+        == 409
+    )
+    assert not s.api.writes
+
+
+def test_partial_discard_and_stale_snapshot(review):
+    s, c = review
+    session, fields = choices(
+        statement_page(
+            s,
+            c,
+            b"Date,Description,Amount\n2026-01-01,Sample,-40\n2026-01-03,Example,-20\n",
+        )
+    )
+    form = discard_form(s, c)
+    result = c.post(
+        "/access/submit?review=1", data={"session": session, fields[0]: "discard"}
+    )
+    assert (
+        "Discarded 1 from review" in result.text
+        and choices(result.text)[1] == fields[1:]
+    )
+    assert c.post("/access/submit", data=form).status_code == 409
+    assert len(s.store.run("select id from proposal where state='inline'")) == 1
+    assert not s.api.writes

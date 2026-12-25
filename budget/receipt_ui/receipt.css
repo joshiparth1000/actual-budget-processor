@@ -645,3 +645,15 @@ main:has(#comparison) {
     width: 100%;
   }
 }
+
+#discard-pending {
+  color: #913726;
+  border-color: #dcb5a9;
+  background: #fff8f5;
+}
+#unfinished .row button {
+  flex: 1 1 185px;
+}
+#unfinished .row {
+  flex-wrap: wrap;
+}

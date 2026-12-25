@@ -40,6 +40,14 @@ async function send(path, body, opening = false) {
         mappings.scrollIntoView({ block: "start" });
       return;
     }
+    const discarded = result.querySelector("#discarded");
+    if (discarded) {
+      content
+        .querySelector("#unfinished")
+        .closest("form")
+        .replaceWith(discarded);
+      return;
+    }
     const comparison = content.querySelector("#comparison");
     if (comparison && result.querySelector(".reconcile"))
       result.prepend(comparison);
@@ -108,6 +116,30 @@ content.addEventListener("submit", (event) => {
   if (content.hasAttribute("aria-busy")) return;
   const form = event.target;
   const body = new FormData(form);
+  if (event.submitter?.id === "discard-pending") {
+    const button = event.submitter;
+    if (
+      !confirm(
+        "Discard all " +
+          button.dataset.count +
+          " pending statement items across all accounts? Saved decisions and Actual will stay unchanged.",
+      )
+    )
+      return;
+    body.delete("resume");
+    body.set("discard", button.value);
+  } else if (form.querySelector(".reconcile")) {
+    const count = [...body.entries()].filter(
+      ([key, value]) => key.startsWith("pick_") && value === "discard",
+    ).length;
+    if (
+      count &&
+      !confirm(
+        "Discard " + count + " selected items and save your other choices?",
+      )
+    )
+      return;
+  }
   send(form.getAttribute("action") || location.pathname, body);
 });
 if (content.querySelector("#opening")) {
