@@ -401,7 +401,10 @@ def mount(app, s, wake):
                 raise HTTPException(
                     409, "No pending statements. You can upload another file."
                 )
-        return "<h1>Statement review</h1>" + result
+        return (
+            '<h1>Statement review</h1><p class="hint">To see the spending projection, compare the file again. Uploaded statements are not retained.</p>'
+            + result
+        )
 
     def report(session, account, files, start, end, net):
         if not files:
@@ -583,6 +586,7 @@ def mount(app, s, wake):
                     and (excluded.kind='investigate' or proposal.kind=excluded.kind))""",
                     (key, kind, json.dumps(payload)),
                 )
+            changes = forms.simulated_changes(db, proposals) if not s.live else []
             review = forms.statement_review(db, s, sorted(ids))
             if complete:
                 db.execute(
@@ -602,7 +606,7 @@ def mount(app, s, wake):
             "" if fresh else "<p>Already processed · showing the latest comparison.</p>"
         )
         summary = f"""<h1>Statement comparison</h1><section id="comparison" class="summary"><strong>{html.escape(account_name)}</strong>
-        <h2>{matched} of {len(lines)} matched</h2>{forms.comparison_table(lines, ledger, comparison, complete)}<p>No changes made to Actual.</p>{repeat}</section>"""
+        <h2>{matched} of {len(lines)} matched</h2>{forms.comparison_table(lines, ledger, comparison, complete, changes)}<p>No changes made to Actual.</p>{repeat}</section>"""
         if not proposals:
             return summary + "<p>All statement transactions match.</p>"
         return summary + (

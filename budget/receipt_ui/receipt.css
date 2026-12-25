@@ -657,3 +657,38 @@ main:has(#comparison) {
 #unfinished .row {
   flex-wrap: wrap;
 }
+
+#projection {
+  margin: 1.25rem 0;
+  border-top: 1px solid #d6e0dd;
+}
+#projection tbody tr:nth-child(2) {
+  background: #dcefe9;
+  font-weight: 700;
+}
+#projection summary {
+  color: #075f55;
+  padding: 0.55rem 0;
+  cursor: pointer;
+}
+#projection li {
+  overflow-wrap: anywhere;
+}
+#live-gap {
+  display: block;
+  color: #075f55;
+  font-size: 0.875rem;
+  text-align: center;
+}
+@media (max-width: 520px) {
+  #content #projection :is(th, td) {
+    font-size: 0.82rem;
+    padding: 9px 4px;
+  }
+  #content form:has(#live-gap:not(:empty)) footer {
+    flex-direction: column;
+  }
+  #content form:has(#live-gap:not(:empty)) footer button {
+    width: 100%;
+  }
+}

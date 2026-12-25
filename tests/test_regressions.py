@@ -192,3 +192,54 @@ def test_metrics_queries_and_retention(tmp_path):
     assert s.store.run("select nonce from notice where created=1") == [
         dict(nonce="pending")
     ]
+
+
+def test_projection_saved_and_posted_actions(tmp_path):
+    s = build(tmp_path)
+    c = TestClient(create(s), headers={"Origin": s.api.env["PUBLIC_URL"]})
+    s.api.existing = [ledger(TODAY, id="first")]
+    data = f"Date,Description,Amount\n{TODAY},Shop,-17\n{TODAY},Missing,-8\n{TODAY},Credit,5\n".encode()
+    page = statement_page(s, c, data)
+    assert 'data-statement="2000" data-actual="1500" data-saved="0"' in page
+    session, fields = choices(page)
+    assert len(fields) == 3
+    result = c.post(
+        "/access/submit?review=1",
+        data={
+            "session": session,
+            fields[0]: "correct",
+            fields[1]: "add",
+            fields[2]: "add",
+        },
+    )
+    assert 'data-submitted-change="500"' in result.text
+    assert 'data-saved="0"' in statement_page(s, c, data)
+    actions.process(s)
+    page = statement_page(s, c, data)
+    assert 'data-saved="500"' in page and "Saved dry-run changes (3)" in page
+    s.api.existing[0]["amount"] = -1700
+    assert 'data-actual="1700" data-saved="300"' in statement_page(s, c, data)
+    s.store.run(
+        "update proposal set state='inline',kind='investigate' where decision='add'"
+    )
+    assert 'data-saved="0"' in statement_page(s, c, data)
+    assert not s.api.writes
+
+
+def test_cutoff_only_unmatched_purchases_on_partial_export():
+    later = TODAY + timedelta(days=2)
+    line = statements.Line(TODAY, -1500, "Shop", "", later)
+    rows = [
+        ledger(later, id="first"),
+        dict(ledger(later, -400, id="late"), imported_payee="<Late>"),
+        ledger(later, 200, id="credit"),
+        ledger(later, -300, id="transfer", transfer_id="ref"),
+    ]
+    pairs = list(statements.matches([line], rows))
+    partial = forms.comparison_table([line], rows, pairs, None)
+    assert 'data-cutoff="400"' in partial and "Possible cutoff charges (1)" in partial
+    assert "&lt;Late&gt;" in partial and "<Late>" not in partial
+    full = forms.comparison_table(
+        [line], rows, pairs, (TODAY.isoformat(), later.isoformat())
+    )
+    assert 'data-cutoff="0"' in full and "Possible cutoff charges" not in full

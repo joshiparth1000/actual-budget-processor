@@ -105,7 +105,19 @@ def run(engine):
             page.select_option("#row-filter", "missing")
             assert page.locator("tr.choice:visible").count() > 0
             widths()
-            page.locator(".choice select").first.select_option("keep")
+            toggle = page.locator(".choice select").first
+            assert page.inner_text("#projected-net") == "$0.00"
+            toggle.select_option("add")
+            assert page.inner_text("#projected-net") == (
+                "$10.00" if manual else "-$40.00"
+            )
+            assert page.inner_text("#projected-gap") == (
+                "Balanced" if manual else "$12.34 lower"
+            )
+            toggle.select_option("keep")
+            assert page.inner_text("#projected-net") == "$0.00"
+            if manual:
+                toggle.select_option("add")
             assert page.inner_text("#selected-count") == "1 selected"
             page.fill("#find-row", "nomatch")
             assert page.inner_text("#selected-count") == "0 visible · 1 hidden"
@@ -115,6 +127,11 @@ def run(engine):
             page.click("footer button")
             page.get_by_text("Decisions saved", exact=False).wait_for()
             assert page.locator(".choice select").count() == (0 if manual else 1)
+            assert page.inner_text("#projected-net") == (
+                "$10.00" if manual else "$0.00"
+            )
+            if manual:
+                assert "awaiting verification" in page.inner_text("#projection-note")
             widths()
         s.store.run("update access set created=0")
         page.goto(origin + "/access#" + issue(s.store, "upload"))
@@ -122,6 +139,41 @@ def run(engine):
         page.wait_for_selector(".choice select")
         assert page.locator(".choice select").count() == 1
         assert len(s.api.sent) == 0 and not s.api.writes
+        s.store.run("update access set created=0")
+        s.api.existing = [
+            dict(
+                id="one",
+                account="a",
+                date="2025-04-01",
+                imported_payee="Sample",
+                amount=-1000,
+            ),
+            dict(
+                id="two",
+                account="a",
+                date="2025-04-02",
+                imported_payee="Next purchase",
+                amount=-2200,
+            ),
+        ]
+        page.goto(origin + "/access#" + issue(s.store, "upload"))
+        page.select_option("select[name=account]", "a")
+        page.set_input_files(
+            "[name=files]",
+            dict(
+                name="sample.csv",
+                mimeType="text/csv",
+                buffer=b"Transaction Date,Posted Date,Description,Amount\n2025-04-01,2025-04-03,Sample,-12\n",
+            ),
+        )
+        page.click("button.primary")
+        assert page.inner_text("#projected-net") == "$34.00"
+        assert page.inner_text("#projected-gap") == "$22.00 higher"
+        assert page.inner_text("#adjusted-gap") == "Balanced"
+        page.locator(".choice select").first.select_option("keep")
+        assert page.inner_text("#adjusted-gap") == "$2.00 lower"
+        page.get_by_text("Possible cutoff charges", exact=False).click()
+        assert page.get_by_text("Next purchase", exact=False).first.is_visible()
         widths()
         print("Mobile automatic and manual CSV, inline save and resume passed")
         assert not errors

@@ -62,8 +62,15 @@ async function send(path, body, opening = false, submitter = null) {
       return;
     }
     const comparison = content.querySelector("#comparison");
-    if (comparison && result.querySelector(".reconcile"))
-      result.prepend(comparison);
+    const saved = result.querySelector("[data-submitted-change]");
+    if (comparison && saved) {
+      const projection = comparison.querySelector("#projection");
+      projection.dataset.submitted = String(
+        Number(projection.dataset.submitted) +
+          Number(saved.dataset.submittedChange),
+      );
+      saved.after(comparison);
+    }
     content.replaceChildren(...result.childNodes);
     updateCount();
     document.title =
@@ -85,17 +92,69 @@ async function send(path, body, opening = false, submitter = null) {
     if (button) button.disabled = false;
   }
 }
+const currency = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+});
+function usd(cents) {
+  return currency.format(cents / 100);
+}
+function updateProjection(selected) {
+  const panel = content.querySelector("#projection");
+  if (!panel) return;
+  const { statement, actual, saved, cutoff, submitted } = panel.dataset;
+  const delta = selected.reduce(
+    (sum, input) =>
+      sum +
+      (["correct", "add"].includes(input.value)
+        ? Number(input.dataset.spending)
+        : 0),
+    0,
+  );
+  const projected = Number(actual) + Number(saved) + Number(submitted) + delta;
+  function gap(net) {
+    const difference = net - Number(statement);
+    return difference === 0
+      ? "Balanced"
+      : usd(Math.abs(difference)) + (difference > 0 ? " higher" : " lower");
+  }
+  panel.querySelector("#current-gap").textContent = gap(Number(actual));
+  panel.querySelector("#projected-net").textContent = usd(projected);
+  panel.querySelector("#projected-gap").textContent = gap(projected);
+  const adjusted = projected - Number(cutoff);
+  if (Number(cutoff)) {
+    panel.querySelector("#adjusted-net").textContent = usd(adjusted);
+    panel.querySelector("#adjusted-gap").textContent = gap(adjusted);
+  }
+  const note = ["Selected changes " + usd(delta)];
+  if (Number(submitted))
+    note.push(
+      "Submitted this session " +
+        usd(Number(submitted)) +
+        " (awaiting verification)",
+    );
+  panel.querySelector("#projection-note").textContent =
+    note.join(" · ") +
+    ". Only imports and amount changes affect the projection. Compare again after processing to confirm saved results.";
+  const summary = content.querySelector("#live-gap");
+  if (summary)
+    summary.textContent =
+      "Projected · " +
+      gap(projected) +
+      (Number(cutoff) ? " · Cutoff estimate · " + gap(adjusted) : "");
+}
 function updateCount() {
   const count = content.querySelector("#selected-count");
-  if (!count) return;
   const selected = [...content.querySelectorAll(".choice select")].filter(
     (input) => input.value,
   );
+  updateProjection(selected);
+  if (!count) return;
   const hidden = selected.filter((input) => input.closest("[hidden]")).length;
   count.textContent = hidden
     ? selected.length - hidden + " visible · " + hidden + " hidden"
     : selected.length + " selected";
-  count.nextElementSibling.disabled = !selected.length;
+  count.closest("footer").querySelector("button").disabled = !selected.length;
 }
 function filterRows() {
   const query = document.getElementById("find-row").value.trim().toLowerCase();

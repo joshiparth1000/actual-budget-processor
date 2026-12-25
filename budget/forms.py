@@ -179,7 +179,82 @@ def money(value):
     return f"{'-' if value < 0 else ''}${abs(value) / 100:,.2f}"
 
 
-def comparison_table(lines, ledger, comparison, complete):
+def spending_change(kind, p):
+    """Net spending is the negative of the signed ledger change, in cents."""
+    if kind == "missing":
+        return -p.get("amount", 0)
+    if kind == "correction" and p.get("before") is not None:
+        return p["before"] - p["amount"]
+    return 0
+
+
+def simulated_changes(db, proposals):
+    # Only current proposals can contribute. A posting now in Actual drops out.
+    current = {
+        key: (kind, p)
+        for key, kind, p in proposals
+        if kind in ("missing", "correction")
+    }
+    if not current:
+        return []
+    saved = db.execute(
+        """select id,kind from proposal where state='simulated'
+       and ((kind='missing' and decision='add') or (kind='correction' and decision='correct'))
+       and id in (select value from json_each(?))""",
+        (json.dumps(list(current)),),
+    )
+    return [
+        (current[key][1], spending_change(kind, current[key][1]))
+        for key, kind in saved
+        if current[key][0] == kind
+    ]
+
+
+def projection(statement, actual, changes, late, cutoff):
+    def details(title, entries):
+        if not entries:
+            return ""
+        items = "".join(
+            f"<li>{escape(date)} · {escape(name)} <strong>{money(amount)}</strong></li>"
+            for date, name, amount in sorted(entries, reverse=True)
+        )
+        return f"<details><summary>{title} ({len(entries)}) · {money(sum(row[2] for row in entries))}</summary><ul>{items}</ul></details>"
+
+    saved = sum(change for _, change in changes)
+    timing = sum(-x["amount"] for x in late)
+    breakdown = details(
+        "Saved dry-run changes",
+        [(p["date"], p["merchant"], delta) for p, delta in changes],
+    )
+    if late:
+        breakdown += details(
+            "Possible cutoff charges",
+            [
+                (
+                    x["date"],
+                    x.get("statement_payee")
+                    or x.get("imported_payee")
+                    or "Actual purchase",
+                    -x["amount"],
+                )
+                for x in late
+            ],
+        )
+        breakdown += f'<p class="hint">The estimate excludes unpaired purchases after {cutoff}, the last transaction date in the file. They may appear on the next statement. Actual stays unchanged.</p>'
+    adjusted = (
+        '<tr><th scope="row">After possible cutoff</th><td id="adjusted-net"></td><td id="adjusted-gap"></td></tr>'
+        if late
+        else ""
+    )
+    return f"""<div id="projection" data-statement="{statement}" data-actual="{actual}" data-saved="{saved}" data-cutoff="{timing}" data-submitted="0">
+    <h3>Net spending</h3><p class="hint">Purchases minus payments and refunds for this period. The statement shows <strong>{money(statement)}</strong>.</p>
+    <div class="table-scroll"><table aria-label="Spending projection"><thead><tr><th>Actual</th><th>Net spending</th><th>vs. statement</th></tr></thead>
+    <tbody><tr><th scope="row">Current</th><td>{money(actual)}</td><td id="current-gap"></td></tr>
+    <tr><th scope="row">Projected</th><td id="projected-net"></td><td id="projected-gap"></td></tr>{adjusted}</tbody></table></div>
+    <p id="projection-note" class="hint"></p>{breakdown}</div>"""
+
+
+def comparison_table(lines, ledger, comparison, complete, changes=()):
     """Use the export span plus linked entries, never the entire lookup buffer."""
     ledger = ledger_rows(ledger)
     start, end = complete or (
@@ -265,10 +340,23 @@ def comparison_table(lines, ledger, comparison, complete):
         detail = f"""<details><summary>Unpaired Actual entries · {len(extra)}</summary>
         <p>These may include ambiguous matches or entries outside a partial export.</p>
         <div class="table-scroll"><table><thead><tr><th>Date</th><th>Merchant</th><th>Actual</th></tr></thead><tbody>{entries}</tbody></table></div></details>"""
+    cutoff = max(line.date for line in lines).isoformat()
+    late = (
+        []
+        if complete
+        else [
+            x
+            for x in extra
+            if x["date"] > cutoff
+            and x["amount"] < 0
+            and not (x.get("transfer_id") or x.get("transfer"))
+        ]
+    )
+    preview = projection(-sum(statement), -sum(actual), changes, late, cutoff)
     return f"""<p>{start} to {end} · {len(statement)} statement entries · {len(actual)} in Actual</p>
     <div class="table-scroll"><table class="compare"><thead><tr><th>USD</th><th>Statement</th><th>Actual</th><th>Difference</th></tr></thead>
     <tbody>{rows}</tbody></table></div>
-    <p class="hint">Difference = statement minus Actual. Includes Actual entries in this period and matches just outside it. A partial export can leave a difference.</p>{analysis}{detail}"""
+    <p class="hint">Difference = statement minus Actual. Includes Actual entries in this period and matches just outside it. A partial export can leave a difference.</p>{preview}{analysis}{detail}"""
 
 
 def discrepancy_row(p, kind, control):
@@ -315,6 +403,8 @@ def choice_form(rows, session, *, inline=False):
         p = json.loads(row["payload"])
         eligible = row["kind"] == "missing" and p.get("bank_id")
         attr = "data-import" if eligible else ""
+        if inline and row["kind"] in ("missing", "correction"):
+            attr += f' data-spending="{spending_change(row["kind"], p)}"'
         count += bool(eligible)
         choices = actions.review_choices(row["kind"], p, inline)
         default = None
@@ -374,7 +464,7 @@ def choice_form(rows, session, *, inline=False):
         else f'<button type="button" id="bulk">Select {count} eligible imports</button>'
     )
     counter = (
-        '<span id="selected-count" aria-live="polite">0 selected</span>'
+        '<div aria-live="polite"><span id="selected-count">0 selected</span><span id="live-gap"></span></div>'
         if inline
         else ""
     )
@@ -548,7 +638,12 @@ def save(s, data, wake):
             if len(selected) > len(discarded)
             else "Review updated"
         )
-        return f"<h2>{title}</h2>{dry}{note}" + (
+        submitted = sum(
+            spending_change(row["kind"], json.loads(row["payload"]))
+            for row, action in selected
+            if action in ("add", "correct")
+        )
+        return f'<h2 data-submitted-change="{submitted}">{title}</h2>{dry}{note}' + (
             next_form or "<p>No more items to review in this comparison.</p>"
         )
     note = follow_up(group) if len(rows) > len(selected) else ""
