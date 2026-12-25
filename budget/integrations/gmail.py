@@ -171,11 +171,15 @@ class Gmail(Transport):
             )
         ):
             raise PermissionError("Invalid grouped notice")
-        url = self.env["PUBLIC_URL"].rstrip("/") + "/access#" + token
+        origin = self.env["PUBLIC_URL"].rstrip("/")
         return self._trash_verified(
             mid,
             lambda message: (
-                message["subject"] == subject and f'href="{url}"' in message["html"]
+                message["subject"] == subject
+                and any(
+                    f'href="{origin}/{path}#{token}"' in message["html"]
+                    for path in ("review", "access")
+                )
             ),
         )
 

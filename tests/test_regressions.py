@@ -75,7 +75,7 @@ def test_complete_comparison_retires_ledger_only(tmp_path):
         s.store.run("update access set created=0")
         token = redeem(c, issue(s.store, "upload"))
         resp = c.post(
-            "/access/submit",
+            "/review/submit",
             data=dict(account="a", session=token, start=str(TODAY), end=str(TODAY)),
             files={"files": ("test.csv", data.encode())},
         )
@@ -114,7 +114,7 @@ def test_rejected_pair_is_not_imported(tmp_path):
     session, fields = choices(statement_page(s, c, data))
     assert (
         c.post(
-            "/access/submit?review=1", data={"session": session, fields[0]: "different"}
+            "/review/submit?review=1", data={"session": session, fields[0]: "different"}
         ).status_code
         == 200
     )
@@ -204,7 +204,7 @@ def test_projection_saved_and_posted_actions(tmp_path):
     session, fields = choices(page)
     assert len(fields) == 3
     result = c.post(
-        "/access/submit?review=1",
+        "/review/submit?review=1",
         data={
             "session": session,
             fields[0]: "correct",

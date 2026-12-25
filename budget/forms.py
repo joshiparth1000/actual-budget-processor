@@ -30,7 +30,7 @@ def follow_up(group):
 
 
 def send(s, group, rows, key):
-    url = escape(s.api.env["PUBLIC_URL"].rstrip("/") + "/access#" + token_for(s, key))
+    url = escape(s.api.env["PUBLIC_URL"].rstrip("/") + "/review#" + token_for(s, key))
     labels = "".join(
         "<li>" + escape(json.loads(r["payload"])["label"]) + "</li>" for r in rows
     )
@@ -468,7 +468,7 @@ def choice_form(rows, session, *, inline=False):
         if inline
         else ""
     )
-    return f"""<form method="post" action="/access/submit?review=1">
+    return f"""<form method="post" action="/review/submit?review=1">
     <input type="hidden" name="session" value="{session}">{bulk}{body}
     <footer>{counter}<button class="primary">Save selections</button></footer></form>"""
 

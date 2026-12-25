@@ -56,7 +56,7 @@ def create(service, lifespan=None, wake=None, cleanup=None):
 
     @app.exception_handler(HTTPException)
     async def review_error(request, exc):
-        if request.url.path in ("/access", "/access/submit", "/upload"):
+        if request.url.path in pages.FORM_PATHS:
             message = {
                 "Gone": "Open a fresh link from the latest review email.",
                 "Forbidden": "Use the original email link in your browser.",
@@ -90,9 +90,7 @@ def create(service, lifespan=None, wake=None, cleanup=None):
         else:
             response = await call_next(request)
             if request.url.path in (
-                "/upload",
-                "/access",
-                "/access/submit",
+                *pages.FORM_PATHS,
                 "/webhook/activebudget-review-confirm",
                 decision_path,
             ):

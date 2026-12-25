@@ -13,7 +13,7 @@ from datetime import timedelta
 
 import httpx
 from fastapi import HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 
 from . import forms, rules, statement_merchants, statements
@@ -68,7 +68,7 @@ def email_link(s, purpose, subject, label):
     token = issue(s.store, purpose)
     if not token:
         return False
-    path = "receipts" if purpose == "receipt" else "access"
+    path = "receipts" if purpose == "receipt" else "review"
     origin = s.api.env["PUBLIC_URL"].rstrip("/")
     try:
         sent = s.reviews.message(
@@ -168,7 +168,7 @@ def aliases_panel(s, session, accounts):
         buttons.append(
             f'<p>{html.escape(description)} <button name="forget" value="{source}.{proof}">Forget</button></p>'
         )
-    return f'<details id="aliases"><summary>Remembered merchants ({len(rows)})</summary><form method="post" action="/access/submit"><input type="hidden" name="session" value="{session}">{"".join(buttons)}</form></details>'
+    return f'<details id="aliases"><summary>Remembered merchants ({len(rows)})</summary><form method="post" action="/review/submit"><input type="hidden" name="session" value="{session}">{"".join(buttons)}</form></details>'
 
 
 def forget_alias(s, session, value):
@@ -209,26 +209,41 @@ def mount(app, s, wake):
         if not length.isdecimal() or len(length) > 9 or int(length) > limit:
             raise HTTPException(413)
 
-    @app.get("/upload", response_class=HTMLResponse)
+    # Browser redirects preserve the fragment without sending it to the server.
+    @app.get("/upload")
+    def old_upload():
+        return RedirectResponse("/reconcile")
+
+    @app.get("/access")
+    def old_access():
+        return RedirectResponse("/review")
+
+    @app.get("/reconcile", response_class=HTMLResponse)
     def upload():
         return '<h1>Compare statements</h1><section><h2>Open a private session</h2><p>Get a single-use link to upload a statement or resume a review. Review discrepancies on the same page.</p><form method="post"><button class="primary">Email me a link</button></form></section>'
 
-    @app.post("/upload", response_class=HTMLResponse)
+    @app.post("/upload", include_in_schema=False, response_class=HTMLResponse)
+    @app.post("/reconcile", response_class=HTMLResponse)
     async def request_link(request: Request):
         guard(request, 512)
         try:
             await run_in_threadpool(
-                email_link, s, "upload", "Statement upload link", "Upload statements"
+                email_link,
+                s,
+                "upload",
+                "Statement reconciliation link",
+                "Reconcile statements",
             )
         except Exception as exc:
             raise HTTPException(503, "Delivery failed. Try again.") from exc
         return "Check the review mailbox. Requests are limited to one per minute and five per hour."
 
-    @app.get("/access", response_class=HTMLResponse)
+    @app.get("/review", response_class=HTMLResponse)
     def landing():
         return '<section id="opening" role="status"><h2>Opening your review…</h2><noscript>Enable JavaScript and reopen the email link.</noscript></section>'
 
-    @app.post("/access", response_class=HTMLResponse)
+    @app.post("/access", include_in_schema=False, response_class=HTMLResponse)
+    @app.post("/review", response_class=HTMLResponse)
     async def exchange(request: Request):
         guard(request, 512)
         async with request.form(max_fields=1, max_files=0) as form:
@@ -264,7 +279,7 @@ def mount(app, s, wake):
             (digest(session), now + 900, digest(token), now),
         )
         row = check(store, session)
-        prefix = f'<form method="post" action="/access/submit" enctype="multipart/form-data"><input type="hidden" name="session" value="{session}">'
+        prefix = f'<form method="post" action="/review/submit" enctype="multipart/form-data"><input type="hidden" name="session" value="{session}">'
         if row["purpose"] == "upload":
             with closing(store.connect()) as db:
                 pending, proof = forms.discard_snapshot(db, s, session)
@@ -300,7 +315,8 @@ def mount(app, s, wake):
             )
         return edit_form(prefix, json.loads(row["payload"]), refs, s.live)
 
-    @app.post("/access/submit", response_class=HTMLResponse)
+    @app.post("/access/submit", include_in_schema=False, response_class=HTMLResponse)
+    @app.post("/review/submit", response_class=HTMLResponse)
     async def submit(request: Request):
         if "review" in request.query_params:
             guard(request, 1000000)

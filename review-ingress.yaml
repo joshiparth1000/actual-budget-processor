@@ -26,6 +26,13 @@ spec:
                 port:
                   number: 80
           - <<: *confirm
+            path: /reconcile
+          - <<: *confirm
+            path: /review
+          - <<: *confirm
+            path: /review/submit
+          # Older bookmarks, emails and open forms
+          - <<: *confirm
             path: /upload
           - <<: *confirm
             path: /access

@@ -140,7 +140,7 @@ class Reviews:
         edit = access.issue(self.store, "edit", item)
         if edit:
             origin = self.env["PUBLIC_URL"].rstrip("/")
-            content += f'<p><a href="{origin}/access#{edit}">Edit &amp; Approve</a></p>'
+            content += f'<p><a href="{origin}/review#{edit}">Edit &amp; Approve</a></p>'
         sent = self.message(notice["nonce"], title, content)
         self.store.sent(notice["id"], sent)
         self.store.event(

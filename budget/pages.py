@@ -9,11 +9,21 @@ CSS = (UI / "receipt.css").read_text()
 SCRIPT = (UI / "review.js").read_text()
 
 
+FORM_PATHS = (
+    "/review",
+    "/review/submit",
+    "/reconcile",
+    "/access",
+    "/access/submit",
+    "/upload",
+)
+
+
 def page(request, live, content, status=200):
     nonce = request.state.nonce
     path = request.url.path
-    interactive = path in ("/access", "/access/submit", "/upload")
-    title = "Statements" if path == "/upload" else "Review"
+    interactive = path in FORM_PATHS
+    title = "Statements" if path == "/reconcile" else "Review"
     if status >= 400:
         heading = {
             410: "Link expired or already used",

@@ -23,25 +23,25 @@ def review(tmp_path):
 
 
 def link(s):
-    return re.search(r"/access#([\w-]+)", s.api.sent[-1].get_content())[1]
+    return re.search(r"/review#([\w-]+)", s.api.sent[-1].get_content())[1]
 
 
 def redeem(c, token):
-    assert c.get("/access").status_code == 200
-    response = c.post("/access", data={"token": token})
+    assert c.get("/review").status_code == 200
+    response = c.post("/review", data={"token": token})
     assert response.status_code == 200, response.text
-    assert c.post("/access", data={"token": token}).status_code == 410
+    assert c.post("/review", data={"token": token}).status_code == 410
     return re.search('name="session" value="([^"]+)"', response.text)[1]
 
 
 def test_upload(review):
     s, c = review
     assert (
-        c.post("/upload", headers={"origin": "https://wrong.invalid"}).status_code
+        c.post("/reconcile", headers={"origin": "https://wrong.invalid"}).status_code
         == 403
     )
     for _ in range(3):
-        assert c.post("/upload").status_code == 200
+        assert c.post("/reconcile").status_code == 200
     assert len(s.api.sent) == 2 and s.api.sent[-1]["To"] == s.api.env["REVIEW_TO"]
     token = link(s)
     session = redeem(c, token)
@@ -57,17 +57,17 @@ def test_upload(review):
     }
     assert (
         c.post(
-            "/access/submit", data=data, files={"files": ("bad.pdf", b"bad")}
+            "/review/submit", data=data, files={"files": ("bad.pdf", b"bad")}
         ).status_code
         == 422
     )
-    result = c.post("/access/submit", data=data, files=files)
+    result = c.post("/review/submit", data=data, files=files)
     assert (
         result.status_code == 200
         and "No match" in result.text
         and "<script>" not in result.text
     )
-    assert c.post("/access/submit", data=data, files=files).status_code == 410
+    assert c.post("/review/submit", data=data, files=files).status_code == 410
     assert not s.api.writes
 
 
@@ -82,10 +82,10 @@ def test_edit(review):
         category="c",
         notes="test",
     )
-    assert c.post("/access/submit", data=data).status_code == 422
+    assert c.post("/review/submit", data=data).status_code == 422
     data["amount"] = "-23.42"
-    assert c.post("/access/submit", data=data).status_code == 200
-    assert c.post("/access/submit", data=data).status_code == 410
+    assert c.post("/review/submit", data=data).status_code == 200
+    assert c.post("/review/submit", data=data).status_code == 410
     row = s.store.run("select * from item")[0]
     assert (
         row["decision"] == "approved"
@@ -104,17 +104,17 @@ def test_decision_closes_edit(review):
     s, c = review
     session = redeem(c, link(s))
     decision(s)
-    assert c.post("/access/submit", data={"session": session}).status_code == 410
+    assert c.post("/review/submit", data={"session": session}).status_code == 410
 
 
 def test_expiry(review):
     s, c = review
     token = link(s)
     s.store.run("update access set expires=0")
-    assert c.post("/access", data={"token": token}).status_code == 410
+    assert c.post("/review", data={"token": token}).status_code == 410
     session = redeem(c, issue(s.store, "upload"))
     s.store.run("update access set expires=0")
-    assert c.post("/access/submit", data={"session": session}).status_code == 410
+    assert c.post("/review/submit", data={"session": session}).status_code == 410
 
 
 def test_queue(review):
@@ -152,7 +152,7 @@ def test_race(review):
     with ThreadPoolExecutor(4) as pool:
         codes = list(
             pool.map(
-                lambda _: c.post("/access", data={"token": token}).status_code, range(4)
+                lambda _: c.post("/review", data={"token": token}).status_code, range(4)
             )
         )
     assert sorted(codes) == [200, 410, 410, 410]
@@ -162,7 +162,7 @@ def test_hourly_limit(review, monkeypatch):
     s, c = review
     for i in range(6):
         monkeypatch.setattr("budget.access.time.time", lambda i=i: 1800000000 + 61 * i)
-        assert c.post("/upload").status_code == 200
+        assert c.post("/reconcile").status_code == 200
     assert len(s.api.sent) == 6
 
 
@@ -179,7 +179,7 @@ def test_block_duplicate_edit(review):
         )
     ]
     response = c.post(
-        "/access/submit",
+        "/review/submit",
         data=dict(session=session, merchant="Shop", date=TX["date"], amount="-25.99"),
     )
     assert response.status_code == 409
@@ -199,7 +199,7 @@ def test_pause_invalidates_all_links(review):
     s, c = review
     token = link(s)
     legacy_statement(s)
-    assert c.post("/access", data={"token": token}).status_code == 410
+    assert c.post("/review", data={"token": token}).status_code == 410
     assert s.store.pending(1)
     assert not s.api.writes
 
@@ -245,7 +245,7 @@ def test_confirmed_statement_account(review):
 
     def send(session, account, net="-12.50"):
         return c.post(
-            "/access/submit",
+            "/review/submit",
             data={"account": account, "session": session, "net": net},
             files=files,
         )
@@ -271,8 +271,8 @@ def test_foreign_post_and_prefetch(review):
         ).status_code
         == 403
     )
-    assert c.get("/access", headers={"Sec-Purpose": "prefetch"}).status_code == 403
-    assert c.get("/access").headers["referrer-policy"] == "strict-origin"
+    assert c.get("/review", headers={"Sec-Purpose": "prefetch"}).status_code == 403
+    assert c.get("/review").headers["referrer-policy"] == "strict-origin"
     assert s.store.pending(1)
 
 
@@ -282,10 +282,10 @@ def test_foreign_post_and_prefetch(review):
 def test_mobile_edit(review, direction, expected):
     s, c = review
     token = link(s)
-    landing = c.get("/access")
+    landing = c.get("/review")
     assert "Continue securely" not in landing.text
     assert "history.replaceState" in landing.text
-    page = c.post("/access", data={"token": token})
+    page = c.post("/review", data={"token": token})
     assert s.store.pending(1)
     assert "Original transaction" in page.text and 'inputmode="decimal"' in page.text
     assert 'value="expense" checked' in page.text and 'value="25.99"' in page.text
@@ -293,9 +293,9 @@ def test_mobile_edit(review, direction, expected):
     fields = dict(
         session=session, merchant="Store", date=TX["date"], direction=direction
     )
-    invalid = c.post("/access/submit", data=dict(fields, amount="-12.34"))
+    invalid = c.post("/review/submit", data=dict(fields, amount="-12.34"))
     assert invalid.status_code == 422 and s.store.pending(1)
-    success = c.post("/access/submit", data=dict(fields, amount="12.34"))
+    success = c.post("/review/submit", data=dict(fields, amount="12.34"))
     assert success.status_code == 200
     assert (
         json.loads(s.store.run("select payload from item")[0]["payload"])[
@@ -303,7 +303,7 @@ def test_mobile_edit(review, direction, expected):
         ]
         == expected
     )
-    expired = c.post("/access", data={"token": token})
+    expired = c.post("/review", data={"token": token})
     assert expired.status_code == 410
     for response in [
         landing,
@@ -311,7 +311,7 @@ def test_mobile_edit(review, direction, expected):
         invalid,
         success,
         expired,
-        c.get("/upload"),
+        c.get("/reconcile"),
         c.get("/webhook/activebudget-review-confirm"),
     ]:
         assert '<meta name="viewport"' in response.text and "<header>" in response.text
@@ -358,7 +358,7 @@ def test_csv_picker_and_retry(review, monkeypatch):
     import httpx
 
     s, c = review
-    c.post("/upload")
+    c.post("/reconcile")
     data = {"session": redeem(c, link(s)), "account": "a"}
     files = {
         "files": (
@@ -368,7 +368,7 @@ def test_csv_picker_and_retry(review, monkeypatch):
     }
 
     def send():
-        return c.post("/access/submit", data=data, files=files)
+        return c.post("/review/submit", data=data, files=files)
 
     r = send()
     assert (
@@ -407,7 +407,7 @@ def statement_page(s, c, raw):
     s.store.run("update access set created=0")
     session = redeem(c, issue(s.store, "upload"))
     result = c.post(
-        "/access/submit",
+        "/review/submit",
         data={"account": "a", "session": session},
         files={"files": ("sample.csv", raw)},
     )
@@ -433,7 +433,7 @@ def test_inline_partial_save_resume_and_expiry(review):
     assert len(fields) == 2
     actions.deliver(s)
     assert len(s.api.sent) == initial
-    endpoint = "/access/submit?review=1"
+    endpoint = "/review/submit?review=1"
     bad = {"session": session, fields[0]: "keep", fields[1]: "correct"}
     assert c.post(endpoint, data=bad).status_code == 409
     response = c.post(endpoint, data={"session": session, fields[0]: "keep"})
@@ -450,7 +450,7 @@ def test_inline_partial_save_resume_and_expiry(review):
     assert len(s.api.sent) == initial
     s.store.run("update access set created=0")
     upload = redeem(c, issue(s.store, "upload"))
-    resume = c.post("/access/submit", data={"resume": "1", "session": upload})
+    resume = c.post("/review/submit", data={"resume": "1", "session": upload})
     session, left = choices(resume.text)
     assert left == fields[1:]
     saved = c.post(endpoint, data={"session": session, left[0]: "later"})
@@ -492,7 +492,7 @@ def test_dual_date_match_and_recheck(review):
     assert "1 of 1 matched" in statement_page(s, c, data)
     assert (
         c.post(
-            "/access/submit?review=1", data={"session": session, items[0]: "add"}
+            "/review/submit?review=1", data={"session": session, items[0]: "add"}
         ).status_code
         == 409
     )
@@ -508,7 +508,7 @@ def test_large_inline_selection(review):
     session, items = choices(statement_page(s, c, data.encode()))
     assert len(items) == 112
     files = [("session", (None, session))] + [(item, (None, "keep")) for item in items]
-    saved = c.post("/access/submit?review=1", files=files)
+    saved = c.post("/review/submit?review=1", files=files)
     assert saved.status_code == 200 and "Decisions saved · 112" in saved.text
     assert len(s.store.run("select id from proposal where state='ignored'")) == 112
 
@@ -522,7 +522,7 @@ def test_resume_previously_emailed_statement(review):
     row = s.store.run("select * from proposal where id='pending'")[0]
     token = actions.signed(s, row, "add")
     upload = redeem(c, issue(s.store, "upload"))
-    response = c.post("/access/submit", data={"resume": "1", "session": upload})
+    response = c.post("/review/submit", data={"resume": "1", "session": upload})
     assert "pick_pending" in response.text
     assert not actions.decide(s, token, "add")
 
@@ -535,7 +535,7 @@ def test_inline_conflict_stays_on_statement_page(review):
     page = statement_page(s, c, b"Date,Description,Amount\n2026-01-01,Sample,-40\n")
     session, items = choices(page)
     assert c.post(
-        "/access/submit?review=1", data={"session": session, items[0]: "add"}
+        "/review/submit?review=1", data={"session": session, items[0]: "add"}
     ).is_success
     s.api.existing = [
         dict(
@@ -564,7 +564,7 @@ def test_posted_date_coverage_and_optional_fields(review):
     raw = b"Transaction Date,Posted Date,Description,Amount\n2025-12-30,2026-01-09,Shop,-40\n"
     session = redeem(c, issue(s.store, "upload"))
     r = c.post(
-        "/access/submit",
+        "/review/submit",
         data=dict(session=session, account="a", start="2026-01-01", end="2026-01-31"),
         files={"files": ("sample.csv", raw)},
     )
@@ -661,7 +661,7 @@ def test_variance_does_not_suggest_already_matched_entry(review):
 
 def discard_form(s, c):
     s.store.run("update access set created=0")
-    page = c.post("/access", data={"token": issue(s.store, "upload")}).text
+    page = c.post("/review", data={"token": issue(s.store, "upload")}).text
     return dict(
         session=choices(page)[0],
         discard=re.search('id="discard-pending" value="([^"]+)"', page)[1],
@@ -682,10 +682,10 @@ def test_discard_all_keeps_upload_and_invalidates_earlier_forms(review):
         "insert into proposal(id,kind,payload,state) values('saved','missing','{}','queued')"
     )
     form = discard_form(s, c)
-    assert c.post("/access/submit", data=dict(form, discard="bad")).status_code == 409
-    response = c.post("/access/submit", data=form)
+    assert c.post("/review/submit", data=dict(form, discard="bad")).status_code == 409
+    response = c.post("/review/submit", data=form)
     assert "Discarded 2 pending" in response.text
-    assert c.post("/access/submit", data=form).status_code == 409
+    assert c.post("/review/submit", data=form).status_code == 409
     assert (
         len(
             s.store.run(
@@ -701,14 +701,14 @@ def test_discard_all_keeps_upload_and_invalidates_earlier_forms(review):
         )
     ] == ["inline", "queued", "pending"]
     fresh = c.post(
-        "/access/submit",
+        "/review/submit",
         data=dict(session=form["session"], account="a"),
         files={"files": ("a.csv", data)},
     )
     assert fresh.is_success and set(choices(fresh.text)[1]) == set(fields)
     assert (
         c.post(
-            "/access/submit?review=1", data={"session": session, fields[0]: "add"}
+            "/review/submit?review=1", data={"session": session, fields[0]: "add"}
         ).status_code
         == 409
     )
@@ -726,13 +726,13 @@ def test_partial_discard_and_stale_snapshot(review):
     )
     form = discard_form(s, c)
     result = c.post(
-        "/access/submit?review=1", data={"session": session, fields[0]: "discard"}
+        "/review/submit?review=1", data={"session": session, fields[0]: "discard"}
     )
     assert (
         "Discarded 1 from review" in result.text
         and choices(result.text)[1] == fields[1:]
     )
-    assert c.post("/access/submit", data=form).status_code == 409
+    assert c.post("/review/submit", data=form).status_code == 409
     assert len(s.store.run("select id from proposal where state='inline'")) == 1
     assert not s.api.writes
 
@@ -765,7 +765,7 @@ def test_statement_remember_recommendation(review):
     )
     assert len(fields) == 3
     response = c.post(
-        "/access/submit?review=1",
+        "/review/submit?review=1",
         data={"session": session, **{field: "alias" for field in fields}},
     )
     assert response.status_code == 200
@@ -859,7 +859,7 @@ def test_truncated_adjustment(review):
         "No match"
     ]
     response = c.post(
-        "/access/submit?review=1", data={"session": session, fields[0]: "different"}
+        "/review/submit?review=1", data={"session": session, fields[0]: "different"}
     )
     assert response.status_code == 200
     assert s.store.run("select state from proposal where decision='different'") == [
@@ -884,13 +884,22 @@ def test_statement_newest_first_across_kinds(review):
         s.store.run("update access set created=0")
         upload = redeem(c, issue(s.store, "upload"))
         return choices(
-            c.post("/access/submit", data={"resume": "1", "session": upload}).text
+            c.post("/review/submit", data={"resume": "1", "session": upload}).text
         )
 
     session, fields = resume()
     assert fields == ["pick_latest", "pick_recent", "pick_middle", "pick_old"]
     saved = c.post(
-        "/access/submit?review=1", data={"session": session, "pick_latest": "keep"}
+        "/review/submit?review=1", data={"session": session, "pick_latest": "keep"}
     )
     assert choices(saved.text)[1] == fields[1:]
     assert resume()[1] == fields[1:]
+
+
+def test_previous_statement_bookmark_and_review_link(review):
+    s, c = review
+    assert c.get("/upload").url.path == "/reconcile"
+    assert c.get("/access").url.path == "/review"
+    opened = c.post("/access", data={"token": issue(s.store, "upload")})
+    assert opened.status_code == 200
+    assert 'action="/review/submit"' in opened.text

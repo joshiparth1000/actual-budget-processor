@@ -102,7 +102,7 @@ def test_access(service):
         assert c.post("/receipts/request", json={}).is_success
     assert len(s.api.sent) == 1
     t = re.search("/receipts#([\\w-]+)", s.api.sent[0].get_content())[1]
-    assert c.post("/access", data={"token": t}).status_code == 410
+    assert c.post("/review", data={"token": t}).status_code == 410
     assert (
         c.post("/receipts/open", json={"token": issue(s.store, "upload")}).status_code
         == 410

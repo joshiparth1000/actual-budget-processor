@@ -239,14 +239,14 @@ content.addEventListener("submit", (event) => {
 });
 if (content.querySelector("#opening")) {
   const token = location.hash.slice(1);
-  history.replaceState(null, "", "/access");
-  if (token) send("/access", new URLSearchParams({ token }), true);
+  history.replaceState(null, "", "/review");
+  if (token) send("/review", new URLSearchParams({ token }), true);
   else
     content.textContent =
       "Open the latest link from your review email. This page can’t reopen a private session.";
 }
-// Email apps sometimes reuse an open /access tab for a different link.
-if (location.pathname === "/access") {
+// Email apps sometimes reuse an open /review tab for a different link.
+if (location.pathname === "/review") {
   addEventListener("hashchange", () => {
     if (location.hash) location.reload();
   });

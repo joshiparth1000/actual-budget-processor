@@ -123,7 +123,7 @@ def test_partial_upload_does_not_release_reviews(tmp_path):
         if full:
             data.update(start="2026-09-01", end="2026-09-30")
         r = c.post(
-            "/access/submit",
+            "/review/submit",
             data=data,
             files={
                 "files": (
@@ -166,7 +166,7 @@ def test_edit_updates_bank_identity(tmp_path):
     )
     session = redeem(c, link(s))
     r = c.post(
-        "/access/submit",
+        "/review/submit",
         data=dict(session=session, amount="-23.42", merchant="Shop", date="2026-09-15"),
     )
     assert r.status_code == 200

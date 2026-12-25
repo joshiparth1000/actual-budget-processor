@@ -62,8 +62,13 @@ def run(engine):
 
         for manual in (True, False):
             s.store.run("update access set created=0")
-            page.goto(origin + "/access#" + issue(s.store, "upload"))
+            page.goto(
+                origin
+                + ("/access#" if manual else "/review#")
+                + issue(s.store, "upload")
+            )
             page.select_option("select[name=account]", "a")
+            assert page.url == origin + "/review"
             if manual:
                 page.click("#aliases summary")
                 page.once("dialog", lambda d: d.accept())
@@ -134,7 +139,7 @@ def run(engine):
                 assert "awaiting verification" in page.inner_text("#projection-note")
             widths()
         s.store.run("update access set created=0")
-        page.goto(origin + "/access#" + issue(s.store, "upload"))
+        page.goto(origin + "/review#" + issue(s.store, "upload"))
         page.get_by_text("Resume review", exact=False).first.click()
         page.wait_for_selector(".choice select")
         assert page.locator(".choice select").count() == 1
@@ -156,7 +161,7 @@ def run(engine):
                 amount=-2200,
             ),
         ]
-        page.goto(origin + "/access#" + issue(s.store, "upload"))
+        page.goto(origin + "/review#" + issue(s.store, "upload"))
         page.select_option("select[name=account]", "a")
         page.set_input_files(
             "[name=files]",

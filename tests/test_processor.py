@@ -1003,7 +1003,8 @@ def test_dry_cleanup_retry(tmp_path, monkeypatch):
     "case",
     ["read", "unread", "archived", "wrong_link", "wrong_subject", "missing_sent"],
 )
-def test_expired_form_guard(case, monkeypatch):
+@pytest.mark.parametrize("path", ["review", "access"])
+def test_expired_form_guard(case, monkeypatch, path):
     api = Clients(
         dict(BUDGET_ID="test", MODE="dry-run", PUBLIC_URL="https://example.org"), None
     )
@@ -1012,7 +1013,7 @@ def test_expired_form_guard(case, monkeypatch):
     msg = EmailMessage()
     msg["Subject"] = subject if case != "wrong_subject" else "Other"
     msg.set_content(
-        f'<a href="https://example.org/access#{token}">Review</a>', subtype="html"
+        f'<a href="https://example.org/{path}#{token}">Review</a>', subtype="html"
     )
     labels = {"INBOX", "SENT"}
     if case == "archived":

@@ -10,7 +10,7 @@ from budget import actions, forms
 from budget.rules import ZONE
 from budget.web import create
 
-SAVE = "/access/submit?review=1"
+SAVE = "/review/submit?review=1"
 
 
 def setup_form(tmp_path, kinds):
@@ -25,10 +25,10 @@ def setup_form(tmp_path, kinds):
         headers={"Origin": s.api.env["PUBLIC_URL"]},
     )
     token = {"token": link(s)}
-    assert "history.replaceState" in c.get("/access").text
-    page = c.post("/access", data=token)
+    assert "history.replaceState" in c.get("/review").text
+    page = c.post("/review", data=token)
     assert page.status_code == 200 and "&lt;item 0&gt;" in page.text
-    assert c.post("/access", data=token).status_code == 410
+    assert c.post("/review", data=token).status_code == 410
     assert c.post(SAVE, data=dict(token, pick_0="keep")).status_code == 410
     assert token["token"] not in page.text
     return (
@@ -114,8 +114,8 @@ def test_abandoned_form(tmp_path, monkeypatch):
     now = datetime(2026, 12, 28, 8, 15, tzinfo=ZONE).timestamp()
     actions.deliver(s)
     assert old != link(s)
-    assert c.post("/access", data={"token": old}).status_code == 410
-    assert c.post("/access", data={"token": link(s)}).status_code == 200
+    assert c.post("/review", data={"token": old}).status_code == 410
+    assert c.post("/review", data={"token": link(s)}).status_code == 200
 
 
 def test_unopened_expiry(tmp_path, monkeypatch):
@@ -128,7 +128,7 @@ def test_unopened_expiry(tmp_path, monkeypatch):
     assert before + 86400 <= expires <= time.time() + 86400
     c = TestClient(create(s), headers={"Origin": s.api.env["PUBLIC_URL"]})
     monkeypatch.setattr(time, "time", lambda: expires)
-    assert c.post("/access", data={"token": link(s)}).status_code == 410
+    assert c.post("/review", data={"token": link(s)}).status_code == 410
 
 
 def test_upgrade_retires_reusable_links(tmp_path):
@@ -138,10 +138,10 @@ def test_upgrade_retires_reusable_links(tmp_path):
     old = link(s)
     s.store.run("alter table review_form drop column session")
     s.store = Store(s.store.path, s.store.mode)
-    assert c.post("/access", data={"token": old}).status_code == 410
+    assert c.post("/review", data={"token": old}).status_code == 410
     actions.deliver(s)
     assert link(s) != old
-    assert c.post("/access", data={"token": link(s)}).status_code == 200
+    assert c.post("/review", data={"token": link(s)}).status_code == 200
 
 
 def test_cleanup_retry(tmp_path, monkeypatch):
