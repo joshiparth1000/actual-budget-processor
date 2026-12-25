@@ -320,7 +320,7 @@ def matches(lines, ledger, *, aliases=None):
         ]
     reserved = set()
     results = [("No match", None)] * len(lines)
-    claims = defaultdict(list)
+    retry = set()
     refs = Counter(line.bank_id for line in lines if line.bank_id)
     for j, line in enumerate(lines):
         if line.bank_id and (refs[line.bank_id] > 1 or ids.get(line.bank_id)):
@@ -334,9 +334,8 @@ def matches(lines, ledger, *, aliases=None):
                     "Matched" if x["amount"] == line.amount else "Amount differs",
                     x,
                 )
-    for j, line in enumerate(lines):
-        if results[j][0] != "No match":
-            continue
+
+    def rank(j, line, claims, attempt):
         name = norm(line.name)
         key = merchant_key(name)
         base = location_base(name)
@@ -376,13 +375,15 @@ def matches(lines, ledger, *, aliases=None):
                 continue
             elif any(compatible(key, k) for _, k in labels[i]):
                 tier = 2
-            elif payment and x.get("transfer_id"):
+            elif payment and x.get("transfer_id") and not attempt:
                 tier = 3
             else:
                 continue
             results[j] = ("Ambiguous", None)
             if i in reserved:
                 continue
+            if tier <= 2:
+                retry.add(j)
             purchase = abs((line.date - day).days)
             score = (
                 min(purchase, abs(((line.posted or line.date) - day).days)),
@@ -400,16 +401,36 @@ def matches(lines, ledger, *, aliases=None):
                 claims[fallbacks[0]].append(((WINDOW_DAYS + 1, 0, 0), j))
         if winner is not None:
             claims[winner].append((best, j))
-    for i, group in claims.items():
-        group.sort()
-        if len(group) > 1 and group[0][0] == group[1][0]:
-            continue
-        j = group[0][1]
-        x = ledger[i]
-        other = bank_identity(x.get("imported_id"))
-        conflict = lines[j].bank_id and other and lines[j].bank_id != other
-        results[j] = ("Conflicting bank identifiers" if conflict else "Matched", x)
-        reserved.add(i)
+
+    # Re-rank unresolved rows once after stronger matches claim their entries.
+    # A bounded second pass avoids repeated full scans on large exports.
+    pending = [j for j, (status, _) in enumerate(results) if status == "No match"]
+    for attempt in range(2):
+        claims = defaultdict(list)
+        for j in pending:
+            rank(j, lines[j], claims, attempt)
+        matched_amounts = set()
+        for i, group in claims.items():
+            group.sort()
+            if len(group) > 1 and group[0][0] == group[1][0]:
+                continue
+            j = group[0][1]
+            x = ledger[i]
+            other = bank_identity(x.get("imported_id"))
+            conflict = lines[j].bank_id and other and lines[j].bank_id != other
+            results[j] = ("Conflicting bank identifiers" if conflict else "Matched", x)
+            reserved.add(i)
+            if not conflict:
+                matched_amounts.add(lines[j].amount)
+        if attempt or not matched_amounts:
+            break
+        pending = [
+            j
+            for j in retry
+            if results[j][0] == "Ambiguous" and lines[j].amount in matched_amounts
+        ]
+        if not pending:
+            break
     corrections = defaultdict(list)
     contested = set()
     for j, line in enumerate(lines):
@@ -475,6 +496,11 @@ def suggest_variance(line, status, target, kind, repeats, nearby, linked):
     available = [x for x in nearby if x.get("id") not in linked]
     if len(available) == 1:
         other = available[0]
+        if norm(line.name) in {
+            norm(other.get("imported_payee")),
+            norm(other.get("statement_payee")),
+        }:
+            return "The merchant and amount agree. Check the account’s payee rules and bank references before pairing these entries."
         name = other.get("imported_payee") or "an unnamed entry"
         return f"Possible merchant name difference. Actual has the same amount for {name} on {other['date']}. Verify the payee before importing."
     if available:
@@ -612,7 +638,7 @@ def discrepancies(
             payload.pop("before", None)
             payload["suggestion"] = hints[j]
         elif (
-            not target
+            status == "No match"
             and len(available) == 1
             and norm(name) not in (aliases or {})
             and repeats == 1
@@ -622,6 +648,7 @@ def discrepancies(
             payee = other.get("statement_payee")
             if (
                 payee
+                and norm(name) not in {norm(payee), norm(other.get("imported_payee"))}
                 and demand[other["id"]] == 1
                 and not other.get("transfer_id")
                 and not (bank_id and bank_identity(other.get("imported_id")))

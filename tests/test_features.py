@@ -487,3 +487,43 @@ def test_brand_prefix_requires_unique_exact_purchase():
                 [dict(entry, imported_payee=name + " Roadside Stores")],
             )
         ) == ["No match"]
+
+
+def test_repeated_charge_retries_remaining_candidate():
+    first = statements.Line(TODAY, -1500, "Shop", "", TODAY + timedelta(days=1))
+    second = first._replace(date=first.posted, posted=TODAY + timedelta(days=3))
+    early = ledger(TODAY - timedelta(days=1), id="early")
+    exact = ledger(second.date, id="exact")
+    for rows in ([first, second], [second, first]):
+        pairs = list(statements.matches(rows, [exact, early]))
+        assert all(status == "Matched" for status, _ in pairs)
+        assert [x["id"] for _, x in pairs] == [
+            "early" if row == first else "exact" for row in rows
+        ]
+    assert list(
+        statements.compare([first, second], [early, exact, dict(early, id="tie")])
+    ) == ["Ambiguous", "Matched"]
+    assert list(statements.compare([first, second], [exact])) == [
+        "Ambiguous",
+        "Matched",
+    ]
+
+
+def test_ambiguous_same_merchant_never_suggests_alias():
+    line = statements.Line(TODAY, -1500, "Shop", "")
+    entry = ledger(TODAY, id="a", statement_payee="Shop")
+    _, kind, p = next(
+        statements.discrepancies("a", [line], [entry], comparison=[("Ambiguous", None)])
+    )
+    assert kind == "investigate" and "alias_payee" not in p
+    assert "merchant name difference" not in p["suggestion"]
+
+
+def test_rule_conflict_does_not_suggest_renaming_same_merchant():
+    line = statements.Line(TODAY, -1500, "Shop", "")
+    entry = ledger(TODAY, id="a", statement_payee="Shop")
+    _, kind, p = next(
+        statements.discrepancies("a", [line], [entry], aliases={"SHOP": "other"})
+    )
+    assert kind == "investigate" and "alias_payee" not in p
+    assert "merchant and amount agree" in p["suggestion"]
