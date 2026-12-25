@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from statistics import median
 
+from .log import log, ref
 from .patterns import digest
 from .rules import ZONE, shift
 
@@ -209,48 +210,77 @@ def scan(s):
     recommend = today.weekday() == 0 or not s.store.run(
         "select 1 from proposal where kind='schedule' limit 1"
     )
+    valid = []
+    for schedule in schedules:
+        try:
+            low, high = amount_range(schedule)
+            if any(v is not None and type(v) is not int for v in (low, high)):
+                raise ValueError("Invalid schedule amount")
+            valid.append(schedule)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            log("schedule_invalid", error="InvalidSchedule")
     for account in refs["accounts"]:
         if account.get("closed"):
             continue
         aid = account["id"]
-        rows = s.api.lookup(aid, shift(today.isoformat(), -400), today.isoformat())
-        for schedule in schedules:
+        try:
+            rows = s.api.lookup(aid, shift(today.isoformat(), -400), today.isoformat())
+        except Exception as exc:
+            log(
+                "schedule_lookup_failed", account_ref=ref(aid), error=type(exc).__name__
+            )
+            continue
+        for schedule in valid:
             if schedule.get("account") != aid:
                 continue
-            for due, reason in anomalies(
-                schedule,
-                rows,
-                today,
-                *[
-                    int(s.api.env.get(k, v))
-                    for k, v in [
-                        ("SCHEDULE_GRACE_DAYS", 3),
-                        ("SCHEDULE_TOLERANCE_DAYS", 3),
-                        ("FIXED_INCREASE_PERCENT", 5),
-                        ("VARIABLE_CHANGE_PERCENT", 50),
-                    ]
-                ],
-            ):
-                key = digest(str((schedule["id"], due, reason)))
-                offer(
-                    s.store,
-                    key,
-                    "exception",
-                    dict(label=f"{schedule['name']} · {due} · {reason}"),
+            try:
+                for due, reason in anomalies(
+                    schedule,
+                    rows,
+                    today,
+                    *[
+                        int(s.api.env.get(k, v))
+                        for k, v in [
+                            ("SCHEDULE_GRACE_DAYS", 3),
+                            ("SCHEDULE_TOLERANCE_DAYS", 3),
+                            ("FIXED_INCREASE_PERCENT", 5),
+                            ("VARIABLE_CHANGE_PERCENT", 50),
+                        ]
+                    ],
+                ):
+                    key = digest(str((schedule["id"], due, reason)))
+                    offer(
+                        s.store,
+                        key,
+                        "exception",
+                        dict(label=f"{schedule['name']} · {due} · {reason}"),
+                    )
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                log(
+                    "schedule_check_failed",
+                    account_ref=ref(aid),
+                    error=type(exc).__name__,
                 )
         if recommend:
-            for key, p, anchor in proposals(
-                rows, names, schedules, today, include_anchor=True
-            ):
-                low, high = amount_range(p)
-                label = (
-                    f"{p['name']} · {account['name']} · {low / 100:,.2f}"
-                    + (f" to {high / 100:,.2f}" if low != high else "")
-                    + f" · starting {p['date']['start']}"
-                )
-                offer(
-                    s.store,
-                    key,
-                    "schedule",
-                    dict(label=label, schedule=p, anchor=anchor),
+            try:
+                for key, p, anchor in proposals(
+                    rows, names, valid, today, include_anchor=True
+                ):
+                    low, high = amount_range(p)
+                    label = (
+                        f"{p['name']} · {account['name']} · {low / 100:,.2f}"
+                        + (f" to {high / 100:,.2f}" if low != high else "")
+                        + f" · starting {p['date']['start']}"
+                    )
+                    offer(
+                        s.store,
+                        key,
+                        "schedule",
+                        dict(label=label, schedule=p, anchor=anchor),
+                    )
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                log(
+                    "schedule_recommendation_failed",
+                    account_ref=ref(aid),
+                    error=type(exc).__name__,
                 )

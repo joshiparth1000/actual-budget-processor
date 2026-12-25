@@ -118,14 +118,13 @@ def bindings(s, account, lines, ledger, refs):
     for x in ledger:
         x["statement_payee"] = payees.get(x.get("payee"))
     result = {}
-    for line in lines:
-        name = norm(line.name)
+    for name in {norm(line.name) for line in lines}:
         if name in aliases:
             result[name] = (
                 next(iter(aliases[name])) if len(aliases[name]) == 1 else None
             )
         else:
-            target = learned.get(alias_key(s.key, account, line.name))
+            target = learned.get(alias_key(s.key, account, name))
             if target in payees:
                 result[name] = target
     return result

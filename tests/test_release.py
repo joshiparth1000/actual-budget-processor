@@ -195,7 +195,7 @@ def test_proposal_retry_cap(tmp_path):
     actions.process(s)
     actions.process(s)
     assert s.store.run("select state,kind from proposal") == [
-        dict(state="pending", kind="investigate")
+        dict(state="pending", kind="schedule")
     ]
     s.api.actual.assert_called_once()
 

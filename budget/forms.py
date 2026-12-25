@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 from . import actions
 from .log import log
 from .rules import ZONE
+from .statement_matching import ledger_rows
 from .statement_merchants import alias_key
 
 
@@ -180,18 +181,13 @@ def money(value):
 
 def comparison_table(lines, ledger, comparison, complete):
     """Use the export span plus linked entries, never the entire lookup buffer."""
+    ledger = ledger_rows(ledger)
     start, end = complete or (
         min(line.date for line in lines).isoformat(),
         max(line.posted or line.date for line in lines).isoformat(),
     )
     linked = {target["id"] for _, target in comparison if target is not None}
-    extra = [
-        x
-        for x in ledger
-        if not (x.get("is_child") or x.get("tombstone") or x.get("error"))
-        and start <= x["date"] <= end
-        and x["id"] not in linked
-    ]
+    extra = [x for x in ledger if start <= x["date"] <= end and x["id"] not in linked]
     actual = [x["amount"] for x in ledger if x["id"] in linked] + [
         x["amount"] for x in extra
     ]
@@ -320,27 +316,21 @@ def choice_form(rows, session, *, inline=False):
         eligible = row["kind"] == "missing" and p.get("bank_id")
         attr = "data-import" if eligible else ""
         count += bool(eligible)
-        choices = actions.CHOICES[row["kind"]]
-        if inline:
-            choices = {
-                **choices,
-                "later": "Defer for 7 days",
-                "discard": "Discard from review",
-            }
+        choices = actions.review_choices(row["kind"], p, inline)
         default = None
         if (
             inline
             and row["kind"] == "correction"
+            and p.get("target_version")
             and p.get("target")
             and p.get("before") is not None
         ):
             default = "correct"
             updates += 1
-        if inline and row["kind"] == "investigate" and p.get("alias_payee"):
+        if "alias" in choices:
             if p.get("recommend_alias"):
                 default = "alias"
                 recommended += 1
-            choices = {"alias": "Same merchant · remember", **choices}
         options = "".join(
             f'<option value="{a}"{" selected" if a == default else ""}>{label}</option>'
             for a, label in choices.items()
@@ -365,7 +355,7 @@ def choice_form(rows, session, *, inline=False):
         )
         body = f"""<div class="grid"><label>Find a transaction<input id="find-row" type="search" placeholder="Merchant, date or amount"></label>
         <label>Show<select id="row-filter"><option value="">All discrepancies ({len(rows)})</option>{filters}</select></label></div>
-        <p class="hint">A dash means no confirmed counterpart. Reviewed leaves Actual unchanged. Different transactions dismisses the pairing without importing or editing either entry.</p>
+        <p class="hint">A dash means no confirmed counterpart. Reviewed leaves Actual unchanged. Different transactions rules out this pairing on the next comparison without importing or editing either entry.</p>
         <table class="reconcile"><thead><tr><th>Transaction</th><th>Statement</th><th>Actual</th><th>Difference</th><th>Action</th></tr></thead><tbody>{body}</tbody></table>
         <p hidden id="no-rows">No matching discrepancies. Try another search or filter.</p>"""
     if updates or recommended:
@@ -486,15 +476,9 @@ def save(s, data, wake):
             if (
                 not field.startswith("pick_")
                 or not row
-                or (
-                    action not in actions.CHOICES[row["kind"]]
-                    and not (inline and action == "discard")
-                    and not (
-                        inline
-                        and action == "alias"
-                        and row["kind"] == "investigate"
-                        and json.loads(row["payload"]).get("alias_payee")
-                    )
+                or action
+                not in actions.review_choices(
+                    row["kind"], json.loads(row["payload"]), inline
                 )
             ):
                 return HTMLResponse(
@@ -510,11 +494,13 @@ def save(s, data, wake):
         now = time.time()
         discarded = [row for row, action in selected if action == "discard"]
         learned = {}
+        labels = {}
         for row, action in selected:
             if action != "alias":
                 continue
             p = json.loads(row["payload"])
             source = alias_key(s.key, p["account"], p["merchant"])
+            labels[source] = (p["account"], p["merchant"])
             if learned.setdefault(source, p["alias_payee"]) != p["alias_payee"]:
                 return HTMLResponse(
                     "Nothing saved. Choose only one payee for each merchant.", 409
@@ -522,6 +508,10 @@ def save(s, data, wake):
         if learned:
             db.executemany(
                 "insert or replace into statement_alias values(?,?)", learned.items()
+            )
+            db.executemany(
+                "insert or replace into statement_alias_label values(?,?,?)",
+                [(k, *v) for k, v in labels.items()],
             )
             db.execute(
                 "delete from statement_alias where rowid in (select rowid from statement_alias order by rowid desc limit -1 offset 2000)"
@@ -547,6 +537,8 @@ def save(s, data, wake):
     if inline:
         deferred = sum(action == "later" for _, action in selected)
         note = f"<p>{deferred} deferred for 7 days.</p>" if deferred else ""
+        if any(action == "different" for _, action in selected):
+            note += "<p>Pairing ruled out. Compare the file again to check other candidates. Nothing was imported for this choice.</p>"
         if learned:
             note += f"<p>Remembered {len(learned)} merchant names for future comparisons.</p>"
         if discarded:

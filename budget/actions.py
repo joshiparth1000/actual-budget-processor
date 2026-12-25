@@ -12,7 +12,8 @@ from .log import log
 from .patterns import digest
 from .recurring import advance, overlaps
 from .rules import ZONE, norm, protected, shift
-from .statements import WINDOW_DAYS, Line, matches
+from .statement_matching import ledger_rows, matches, target_version
+from .statement_parser import WINDOW_DAYS, Line
 
 CHOICES = {
     "schedule": {
@@ -35,6 +36,16 @@ TITLES = {
     "exception": "Recurring transaction exceptions",
     "statement": "Statement discrepancies",
 }
+
+
+def review_choices(kind, payload, inline):
+    choices = CHOICES[kind]
+    if not inline:
+        return choices
+    choices = {**choices, "later": "Defer for 7 days", "discard": "Discard from review"}
+    if kind == "investigate" and payload.get("alias_payee"):
+        choices = {"alias": "Same merchant · remember", **choices}
+    return choices
 
 
 def offer(store, key, kind, payload):
@@ -81,8 +92,15 @@ def record(db, row, action, now):
     }.get(action, "queued")
     db.execute(
         """update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=?,
-        payload=case when state='inline' then json_set(payload,'$.inline',1) else payload end where id=?""",
-        (state, now + 604800 if action == "later" else now, action, now, row["id"]),
+        attempts=case when ?='create' then 0 else attempts end,payload=case when state='inline' then json_set(payload,'$.inline',1) else payload end where id=?""",
+        (
+            state,
+            now + 604800 if action == "later" else now,
+            action,
+            now,
+            action,
+            row["id"],
+        ),
     )
 
 
@@ -238,7 +256,6 @@ def apply_statement(s, kind, p):
             and not x.get("error")
         ]
 
-    ledger = lookup()
     line = Line(
         date.fromisoformat(when),
         p["amount"],
@@ -246,7 +263,22 @@ def apply_statement(s, kind, p):
         p["bank_id"],
         date.fromisoformat(posted),
     )
-    status, target = next(matches([line], ledger))
+    ledger = ledger_rows(lookup())
+    if kind == "correction":
+        current = next((x for x in ledger if x.get("id") == p["target"]), None)
+        if not current or protected(current):
+            return "conflict"
+        if current["amount"] == p["amount"]:
+            return "existing"
+        if target_version(current) != p.get("target_version"):
+            return "conflict"
+        if current["amount"] != p["before"] or current["amount"] * p["amount"] <= 0:
+            return "conflict"
+        if not line.near(date.fromisoformat(current["date"])):
+            return "conflict"
+
+    rejected = s.store.rejected_pairs() if kind == "correction" else set()
+    status, target = next(matches([line], ledger, account=account, rejected=rejected))
     if status == "Matched":
         return (
             "conflict"
@@ -254,12 +286,7 @@ def apply_statement(s, kind, p):
             else "existing"
         )
     if kind == "correction":
-        if (
-            status != "Amount differs"
-            or target.get("id") != p["target"]
-            or target["amount"] != p["before"]
-            or protected(target)
-        ):
+        if status != "Amount differs" or target.get("id") != p["target"]:
             return "conflict"
         if not s.live:
             return "simulated"
@@ -325,6 +352,18 @@ def process(s):
             failures += 1
             log("proposal_failed", kind=row["kind"], error=type(exc).__name__)
             if row["attempts"] + 1 >= s.store.limits.attempts:
+                if row["kind"] == "schedule":
+                    p.setdefault("original_label", p["label"])
+                    p["label"] = (
+                        p["original_label"]
+                        + " · Creation could not be verified. Check Actual before retrying or choose Ignore."
+                    )
+                    s.store.run(
+                        """update proposal set state='pending',issued=null,version=version+1,
+                        payload=?,attempts=attempts+1 where id=?""",
+                        (json.dumps(p), row["id"]),
+                    )
+                    continue
                 p.pop("suggestion", None)
                 p.pop("reason", None)
                 p["label"] += " · Retries exhausted. Verify the result in Actual."

@@ -14,14 +14,13 @@ from starlette.exceptions import HTTPException
 from . import actions, pages, receipt_web
 from .access import mount
 from .metrics import metrics
-from .store import DEFER
 
 
 def normalize(value):
     value = value.lower()
     if any(value in choices for choices in actions.CHOICES.values()):
         return value
-    if value in (*DEFER, "duplicate", "remember"):
+    if value in ("duplicate", "remember"):
         return value
     if value in {"deny", "denied", "ignored", "discard", "discarded"}:
         return "ignored"
@@ -149,8 +148,6 @@ def create(service, lifespan=None, wake=None, cleanup=None):
             return "<h2>Decision recorded</h2>" + (
                 "" if service.live else "<p>Dry run. Actual remains unchanged.</p>"
             )
-        if status == "deferred":
-            return "<h2>Review deferred</h2>"
         if status not in ("approved", "denied"):
             return HTMLResponse("Invalid result", 400)
         message = (
@@ -213,8 +210,6 @@ def create(service, lifespan=None, wake=None, cleanup=None):
 
         if wake:
             wake()
-        if action in DEFER:
-            return redirect_result("deferred")
         return redirect_result(
             "approved" if action in ("approved", "remember") else "denied"
         )

@@ -19,6 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from . import forms, rules, statement_merchants, statements
 from .log import log
 from .models import Transaction
+from .patterns import digest as proposal_digest
 
 
 def digest(value):
@@ -138,6 +139,65 @@ def column_picker(index, choice):
         </section>"""
 
 
+def aliases_panel(s, session, accounts):
+    rows = s.store.run(
+        "select * from statement_alias left join statement_alias_label using(source) order by merchant,account"
+    )
+    if not rows:
+        return ""
+    labels = {}
+    if any(not row["merchant"] for row in rows):
+        for row in s.store.run(
+            "select payload from proposal where decision='alias' and payload!='{}'"
+        ):
+            p = json.loads(row["payload"])
+            labels[
+                statement_merchants.alias_key(s.key, p["account"], p["merchant"])
+            ] = (p["account"], p["merchant"])
+    names = {a["id"]: a["name"] for a in accounts}
+    try:
+        payees = {x["id"]: x.get("name") for x in s.api.actual("/payees")}
+    except (httpx.HTTPError, ValueError):
+        payees = {}
+    buttons = []
+    for row in rows:
+        source = row["source"]
+        account, merchant = labels.get(source, (row["account"], row["merchant"]))
+        description = f"{names.get(account, 'Earlier mapping')} · {merchant or source[:8]} → {payees.get(row['payee']) or 'Unavailable payee'}"
+        proof = forms.session_hash(s, f"forget/{session}/{source}/{row['payee']}")
+        buttons.append(
+            f'<p>{html.escape(description)} <button name="forget" value="{source}.{proof}">Forget</button></p>'
+        )
+    return f'<details id="aliases"><summary>Remembered merchants ({len(rows)})</summary><form method="post" action="/access/submit"><input type="hidden" name="session" value="{session}">{"".join(buttons)}</form></details>'
+
+
+def forget_alias(s, session, value):
+    source, _, proof = value.partition(".")
+    with closing(s.store.connect()) as db, db:
+        db.execute("begin immediate")
+        row = db.execute(
+            "select payee from statement_alias where source=?", (source,)
+        ).fetchone()
+        if (
+            not row
+            or not proof.isascii()
+            or not hmac.compare_digest(
+                proof, forms.session_hash(s, f"forget/{session}/{source}/{row[0]}")
+            )
+        ):
+            raise HTTPException(409, "This mapping changed. Reopen statement access.")
+        if not db.execute(
+            "select 1 from access where purpose='upload' and session=? and expires>?",
+            (digest(session), time.time()),
+        ).fetchone():
+            raise HTTPException(410)
+        db.execute("delete from statement_alias where source=?", (source,))
+    log("statement_alias_forgotten")
+    return (
+        '<p id="forgotten">Mapping forgotten. Compare again to refresh the matches.</p>'
+    )
+
+
 def mount(app, s, wake):
     store = s.store
     origin = s.api.env["PUBLIC_URL"].rstrip("/")
@@ -223,6 +283,7 @@ def mount(app, s, wake):
             )
             return (
                 resume
+                + aliases_panel(s, session, refs["accounts"])
                 + prefix
                 + f"""<h1>Compare statements</h1><p>Upload your statement within 15 minutes. Known OFX/QFX accounts are matched automatically.</p>
             <section><h2>Statement details</h2>
@@ -257,6 +318,10 @@ def mount(app, s, wake):
             row = await run_in_threadpool(check, store, session)
             try:
                 if row["purpose"] == "upload":
+                    if isinstance(form.get("forget"), str):
+                        return await run_in_threadpool(
+                            forget_alias, s, session, form["forget"]
+                        )
                     if "discard" in form:
                         return await run_in_threadpool(
                             discard_pending, session, form["discard"]
@@ -426,9 +491,25 @@ def mount(app, s, wake):
                 503,
                 "Could not load transactions from Actual. Nothing was saved. Try Compare with Actual again.",
             ) from exc
-        ledger = [dict(x) for x in ledger if x.get("account") == account]
+        try:
+            ledger = statements.ledger_rows(
+                dict(x) for x in ledger if x.get("account") == account
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                409,
+                "Actual returned conflicting versions of a transaction. Refresh and compare again.",
+            ) from exc
         aliases = statement_merchants.bindings(s, account, lines, ledger, refs)
-        comparison = list(statements.matches(lines, ledger, aliases=aliases))
+        comparison = list(
+            statements.matches(
+                lines,
+                ledger,
+                aliases=aliases,
+                account=account,
+                rejected=store.rejected_pairs(),
+            )
+        )
         results = [status for status, _ in comparison]
         proposals = list(
             statements.discrepancies(
@@ -457,14 +538,19 @@ def mount(app, s, wake):
                     (account, h),
                 ).rowcount
             ids = {key for key, _, _ in proposals}
-            # Retire stale offers only for specific statement lines checked again.
+            # Retire only rechecked lines and Actual-only rows for this complete period.
             checked = {
                 (line.date.isoformat(), line.amount, line.name, line.bank_id)
                 for line in lines
             }
+            legacy = (
+                {proposal_digest(str((account, x["id"], *complete))) for x in ledger}
+                if complete
+                else set()
+            )
             for old in db.execute(
                 """select id,payload from proposal where state in ('pending','inline')
-                 and kind in ('missing','correction','investigate') and json_extract(payload,'$.account')=?""",
+                 and kind in ('missing','correction','investigate') and (json_extract(payload,'$.account')=? or json_extract(payload,'$.account') is null)""",
                 (account,),
             ).fetchall():
                 if old["id"] in ids:
@@ -474,7 +560,15 @@ def mount(app, s, wake):
                     prior.get(field)
                     for field in ("date", "amount", "merchant", "bank_id")
                 )
-                if identity in checked:
+                if (
+                    identity in checked
+                    or old["id"] in legacy
+                    or (
+                        complete
+                        and prior.get("coverage") == list(complete)
+                        and prior.get("actual_id")
+                    )
+                ):
                     db.execute(
                         "update proposal set state='superseded',version=version+1,issued=null,payload='{}' where id=?",
                         (old["id"],),
@@ -485,7 +579,7 @@ def mount(app, s, wake):
                 db.execute(
                     """insert into proposal(id,kind,payload,state) values(?,?,?,'inline')
                     on conflict(id) do update set kind=excluded.kind,version=version+1,payload=excluded.payload,state='inline',issued=null
-                    where proposal.state='superseded' or (proposal.state in ('inline','pending') and proposal.payload!=excluded.payload
+                    where proposal.state='superseded' or (proposal.decision='alias' and proposal.state='ignored' and json_extract(excluded.payload,'$.alias_payee') is not null) or (proposal.state in ('inline','pending') and proposal.payload!=excluded.payload
                     and (excluded.kind='investigate' or proposal.kind=excluded.kind))""",
                     (key, kind, json.dumps(payload)),
                 )

@@ -187,11 +187,12 @@ def test_block_duplicate_edit(review):
 
 
 def legacy_statement(s):
+    s.store.run("insert into pause select item,null,max(id) from notice group by item")
+    s.store.run(
+        "insert into audit(item,stamp,event) select item,created+1,'statement' from notice"
+    )
     nonce = s.store.run("select nonce from notice")[0]["nonce"]
-    data = dict(token=sign(s.key, nonce, "statement"), decision="statement")
-    c = TestClient(create(s, wake=s.process))
-    assert c.post("/webhook/activebudget-review-decision", data=data).status_code == 200
-    assert c.post("/webhook/activebudget-review-decision", data=data).status_code == 409
+    assert not s.store.decide(s.key, sign(s.key, nonce, "statement"))
 
 
 def test_pause_invalidates_all_links(review):

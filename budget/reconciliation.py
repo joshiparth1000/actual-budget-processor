@@ -50,7 +50,7 @@ def tax_groups(d, base):
             groups[i.tax_code or n].add(n)
     scopes = {}
     candidates = {}
-    for k, a in enumerate(d.adjustments):
+    for k, a in sorted(enumerate(d.adjustments), key=lambda pair: not pair[1].tax_code):
         if a.kind != "tax" or a.category or a.item is not None:
             continue
         rate = Decimal(str(a.rate)) / 100 if a.rate else None

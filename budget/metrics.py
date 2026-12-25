@@ -105,7 +105,7 @@ class Metrics(logging.Handler):
         values["scheduler_enabled"] = int(self.enabled)
         values["never_polled"] = int(not values["last_poll_seconds"])
         values["live"] = int(db.mode == "live")
-        for name, sql in {
+        queries = {
             "suspended_fields": "count(*) from reliability where failures>0",
             "receipt_month_micros": "sum(micros) from receipt_usage where month=strftime('%Y-%m','now')",
             "receipt_month_calls": "sum(calls) from receipt_usage where month=strftime('%Y-%m','now')",
@@ -133,13 +133,11 @@ class Metrics(logging.Handler):
             "patterns_suspended": "count(*) from pattern where status in ('investigate','disabled')",
             "exemptions": "count(*) from exemption",
             "awaiting_evidence": "count(*) from observation where external is null and created>unixepoch()-2592000",
-        }.items():
-            values[name] = (
-                db.run("select " + sql.replace(" from ", " as value from ", 1))[0][
-                    "value"
-                ]
-                or 0
-            )
+        }
+        columns = ", ".join(
+            f"coalesce((select {sql}),0) as {name}" for name, sql in queries.items()
+        )
+        values.update(db.run("select " + columns)[0])
         values.update(template_metrics(db))
         return "".join(f"budget_processor_{k} {v}\n" for k, v in sorted(values.items()))
 

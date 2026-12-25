@@ -3,7 +3,7 @@
 import secrets
 import time
 from contextlib import closing
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from . import actions, recurring
 from .batch import Batch
@@ -33,6 +33,8 @@ class Queue:
         self.stop = Event()
         self.integrity_ok = True
         self.threads = []
+        self.active = set()
+        self.guard = Lock()
         self.signals = {lane: Event() for lane in LANES.values()}
 
     def put(self, kind, target=""):
@@ -146,6 +148,15 @@ class Queue:
             getattr(s, kind)()
 
     def perform(self, row):
+        with self.guard:
+            self.active.add(row["owner"])
+        try:
+            self._perform(row)
+        finally:
+            with self.guard:
+                self.active.discard(row["owner"])
+
+    def _perform(self, row):
         with job(row["kind"], self.db.mode):
             try:
                 self.execute(row)
@@ -196,18 +207,21 @@ class Queue:
             "delete from validation_retry where mid in (select mid from observation where created<unixepoch()-2592000)"
         )
         self.db.run("delete from access where expires<unixepoch()-86400")
-        self.db.run(
-            "delete from proposal where kind='batch' and coalesce(decided,issued)<unixepoch()-691200"
-        )
+        self.db.prune_history()
         self.db.run("delete from layout_sample where stamp<unixepoch()-7776000")
         self.db.run(
             "update proposal set payload='{}' where state in ('verified','simulated','ignored','existing','sent') and coalesce(decided,issued)<unixepoch()-7776000 and payload!='{}'"
         )
 
     def renew(self):
-        self.db.run(
-            "update work set lease=unixepoch()+120 where owner is not null and lease>unixepoch()"
-        )
+        with self.guard:
+            owners = tuple(self.active)
+        if owners:
+            placeholders = ",".join("?" for _ in owners)
+            self.db.run(
+                f"update work set lease=unixepoch()+120 where owner in ({placeholders}) and lease>unixepoch()",
+                owners,
+            )
 
     def close(self):
         self.stop.set()

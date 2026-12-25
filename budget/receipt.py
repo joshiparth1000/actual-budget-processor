@@ -237,30 +237,7 @@ def allocation_order(a):
     return (priority.index(a.kind), a.item is None, a.item or 0, a.category, a.cents)
 
 
-def calculate(d, cats, notes, *, draft=False):
-    require(d.currency.upper() == "USD", "Only USD receipts are supported.")
-    require(d.items, "Enter receipt items.")
-    if not draft:
-        require(
-            norm(d.merchant) and d.total > 0, "Enter the merchant and receipt total."
-        )
-        date.fromisoformat(d.date)
-        if issues := checks(d):
-            require(False, issues[0]["message"])
-    values = []
-    breakdown = [dict(price=i.cents, adjustments=defaultdict(int)) for i in d.items]
-    groups = defaultdict(list)
-    extras = defaultdict(int)
-    paid = d.total
-    complete = True
-    for i in d.items:
-        complete = complete and bool(norm(i.name)) and i.category in cats
-        require(
-            i.cents and (draft or complete),
-            "Check item amounts, descriptions and categories.",
-        )
-        values.append(i.cents)
-        groups[i.category].append(i)
+def allocate_adjustments(d, values, breakdown, extras, cats):
     tax_base = None
     for index, a in sorted(
         enumerate(d.adjustments), key=lambda pair: allocation_order(pair[1])
@@ -274,8 +251,6 @@ def calculate(d, cats, notes, *, draft=False):
         )
         if a.kind in ("payment", "discount"):
             require(a.cents < 0, "Discounts and other payments must be negative.")
-        if a.kind == "payment":
-            paid += a.cents
         if a.item is not None:
             require(a.item < len(values), "Choose an existing item.")
             values[a.item] += a.cents
@@ -305,6 +280,33 @@ def calculate(d, cats, notes, *, draft=False):
             for n, part in enumerate(allocate(a.cents, weights)):
                 values[n] += part
                 breakdown[n]["adjustments"][a.kind] += part
+
+
+def calculate(d, cats, notes, *, draft=False):
+    require(d.currency.upper() == "USD", "Only USD receipts are supported.")
+    require(d.items, "Enter receipt items.")
+    if not draft:
+        require(
+            norm(d.merchant) and d.total > 0, "Enter the merchant and receipt total."
+        )
+        date.fromisoformat(d.date)
+        if issues := checks(d):
+            require(False, issues[0]["message"])
+    values = []
+    breakdown = [dict(price=i.cents, adjustments=defaultdict(int)) for i in d.items]
+    groups = defaultdict(list)
+    extras = defaultdict(int)
+    complete = True
+    for i in d.items:
+        complete = complete and bool(norm(i.name)) and i.category in cats
+        require(
+            i.cents and (draft or complete),
+            "Check item amounts, descriptions and categories.",
+        )
+        values.append(i.cents)
+        groups[i.category].append(i)
+    allocate_adjustments(d, values, breakdown, extras, cats)
+    paid = d.total + sum(a.cents for a in d.adjustments if a.kind == "payment")
     for i, v, detail in zip(d.items, values, breakdown, strict=True):
         detail["total"] = v
         require(

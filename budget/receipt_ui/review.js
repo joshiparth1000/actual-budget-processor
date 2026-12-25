@@ -6,7 +6,7 @@ function showError(message) {
   feedback.hidden = false;
   feedback.focus();
 }
-async function send(path, body, opening = false) {
+async function send(path, body, opening = false, submitter = null) {
   feedback.hidden = true;
   content.setAttribute("aria-busy", "true");
   const button = content.querySelector("button.primary");
@@ -38,6 +38,19 @@ async function send(path, body, opening = false) {
       );
       if (mappings?.children.length)
         mappings.scrollIntoView({ block: "start" });
+      return;
+    }
+    const forgotten = result.querySelector("#forgotten");
+    if (forgotten) {
+      const panel = content.querySelector("#aliases");
+      submitter.closest("p").remove();
+      const remaining = panel.querySelectorAll("button").length;
+      if (remaining) {
+        panel.querySelector("summary").textContent =
+          "Remembered merchants (" + remaining + ")";
+      } else panel.remove();
+      feedback.textContent = forgotten.textContent;
+      feedback.hidden = false;
       return;
     }
     const discarded = result.querySelector("#discarded");
@@ -77,9 +90,12 @@ function updateCount() {
   if (!count) return;
   const selected = [...content.querySelectorAll(".choice select")].filter(
     (input) => input.value,
-  ).length;
-  count.textContent = selected + " selected";
-  count.nextElementSibling.disabled = !selected;
+  );
+  const hidden = selected.filter((input) => input.closest("[hidden]")).length;
+  count.textContent = hidden
+    ? selected.length - hidden + " visible · " + hidden + " hidden"
+    : selected.length + " selected";
+  count.nextElementSibling.disabled = !selected.length;
 }
 function filterRows() {
   const query = document.getElementById("find-row").value.trim().toLowerCase();
@@ -93,6 +109,7 @@ function filterRows() {
     if (!row.hidden) visible++;
   }
   document.getElementById("no-rows").hidden = visible > 0;
+  updateCount();
 }
 content.addEventListener("input", (event) => {
   if (event.target.id === "find-row") filterRows();
@@ -116,7 +133,11 @@ content.addEventListener("submit", (event) => {
   if (content.hasAttribute("aria-busy")) return;
   const form = event.target;
   const body = new FormData(form);
-  if (event.submitter?.id === "discard-pending") {
+  if (event.submitter?.name === "forget") {
+    if (!confirm("Forget this merchant mapping for future comparisons?"))
+      return;
+    body.set("forget", event.submitter.value);
+  } else if (event.submitter?.id === "discard-pending") {
     const button = event.submitter;
     if (
       !confirm(
@@ -129,6 +150,16 @@ content.addEventListener("submit", (event) => {
     body.delete("resume");
     body.set("discard", button.value);
   } else if (form.querySelector(".reconcile")) {
+    const hidden = [...form.querySelectorAll("tr[hidden] select")].filter(
+      (input) => input.value,
+    ).length;
+    if (
+      hidden &&
+      !confirm(
+        "Save all selections including " + hidden + " hidden by the filters?",
+      )
+    )
+      return;
     const count = [...body.entries()].filter(
       ([key, value]) => key.startsWith("pick_") && value === "discard",
     ).length;
@@ -140,7 +171,12 @@ content.addEventListener("submit", (event) => {
     )
       return;
   }
-  send(form.getAttribute("action") || location.pathname, body);
+  send(
+    form.getAttribute("action") || location.pathname,
+    body,
+    false,
+    event.submitter,
+  );
 });
 if (content.querySelector("#opening")) {
   const token = location.hash.slice(1);

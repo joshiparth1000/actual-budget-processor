@@ -20,7 +20,18 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
           .venv/bin/python -m pytest -q
+          .venv/bin/vulture budget tools --min-confidence 75
           node tests/receipt_ui.test.mjs
+      - name: Check dry-run overlays
+        run: |
+          set -eo pipefail
+          for overlay in staging running; do
+            kubectl kustomize "deploy/$overlay" | uv run --frozen --with pyyaml python -c 'import sys,json,yaml; print(json.dumps(next(d for d in yaml.safe_load_all(sys.stdin) if d["kind"]=="Deployment")))' | .venv/bin/python tools/check_deployment.py "$overlay"
+          done
+      - name: Mobile statement review
+        run: |
+          uv run --frozen --with playwright playwright install --with-deps chromium webkit
+          PYTHONPATH=.:tests uv run --frozen --with playwright python tests/mobile_review.py
   publish:
     needs: test
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

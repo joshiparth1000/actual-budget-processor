@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS receipt_learning(product TEXT PRIMARY KEY,category TE
 CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,state TEXT DEFAULT 'pending',version INTEGER DEFAULT 1,due REAL DEFAULT 0,issued REAL,decision TEXT,decided REAL,attempts INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
 CREATE TABLE IF NOT EXISTS statement_alias(source TEXT PRIMARY KEY,payee TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS statement_alias_label(source TEXT PRIMARY KEY REFERENCES statement_alias(source) ON DELETE CASCADE,account TEXT,merchant TEXT);
 CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS statement_file(account TEXT,hash TEXT,stamp REAL,PRIMARY KEY(account,hash));
 CREATE TABLE IF NOT EXISTS digest_delivery(id TEXT PRIMARY KEY,kind TEXT,members TEXT,created REAL);
@@ -370,6 +371,38 @@ class Store:
         with closing(self.connect()) as db, db:
             return [dict(row) for row in db.execute(sql, args)]
 
+    def rejected_pairs(self):
+        return {
+            row["id"]
+            for row in self.run("select id from proposal where decision='different'")
+        }
+
+    def prune_history(self):
+        # Retain financial decisions, edits, source IDs and migration evidence.
+        cutoff = time.time() - 365 * 86400
+        with closing(self.connect()) as db, db:
+            db.execute("begin immediate")
+            db.execute("delete from statement_file where stamp<?", (cutoff,))
+            db.execute(
+                """delete from notice where cleaned<? and item in
+                (select id from item where state='completed')""",
+                (cutoff,),
+            )
+            db.execute(
+                "delete from recipient where not exists(select 1 from notice n where n.nonce=recipient.nonce)"
+            )
+            db.execute(
+                """delete from audit where stamp<? and event in ('import requested','retry needed','reminder sent','review requested')
+                and item in (select id from item where state='completed')""",
+                (cutoff,),
+            )
+            db.execute(
+                """delete from validation_event where stamp<? and id not in
+              (select min(id) from validation_event group by mid union select max(id) from validation_event group by mid
+               union select min(id) from validation_event where external is not null group by mid)""",
+                (cutoff,),
+            )
+
     def scout_due(self, now):
         return not self.run("select 1 from pattern_scan where stamp>?", (now - 3600,))
 
@@ -701,7 +734,6 @@ class Store:
             nonce, action, _ = token.split(".")
             if action not in (
                 *Decision,
-                *DEFER,
                 "duplicate",
                 "remember",
             ) or not hmac.compare_digest(sign(key, nonce, action), token):
@@ -740,12 +772,6 @@ class Store:
             db.execute(
                 "insert into audit(item,stamp,event) values(?,?,?)", (item, now, action)
             )
-            if action in DEFER:
-                db.execute(
-                    "insert or replace into pause values(?,?,(select max(id) from notice where item=?))",
-                    (item, now + DEFER[action] if DEFER[action] else None, item),
-                )
-                return True
             if action == "remember":
                 db.execute(
                     "insert or replace into remember_request values(?,?)", (item, scope)
@@ -755,10 +781,6 @@ class Store:
         if row:
             log("decision_recorded", decision=action, **identity(row))
         return bool(row)
-
-
-# Honor timed snoozes signed before the buttons were retired.
-DEFER = {"day": 86400, "two_days": 172800, "week": 604800, "statement": None}
 
 
 def sign(key, nonce, action):
