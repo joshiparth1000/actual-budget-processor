@@ -431,8 +431,8 @@ def statement_review(db, s, ids=None):
         row["id"]: row
         for row in db.execute(
             f"""select * from proposal where {STATEMENT_PENDING}{clause}
-        order by case kind when 'correction' then 0 when 'missing' then 1 else 2 end,
-        json_extract(payload,'$.date') desc,id limit 3001""",
+        order by coalesce(json_extract(payload,'$.date'),json_extract(payload,'$.actual_date')) desc,
+        case kind when 'correction' then 0 when 'missing' then 1 else 2 end,id limit 3001""",
             args,
         )
     }

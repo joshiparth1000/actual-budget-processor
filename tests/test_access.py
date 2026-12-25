@@ -865,3 +865,31 @@ def test_truncated_adjustment(review):
         dict(state="ignored")
     ]
     assert not s.api.writes
+
+
+def test_statement_newest_first_across_kinds(review):
+    from budget import actions
+
+    s, c = review
+    for key, kind, dates in [
+        ("old", "correction", dict(date="2026-01-01", posted="2026-01-06")),
+        ("recent", "missing", dict(date="2026-01-03")),
+        ("middle", "investigate", dict(actual_date="2026-01-02")),
+        ("latest", "investigate", dict(date="2026-01-04")),
+    ]:
+        actions.offer(s.store, key, kind, dict(label=key, **dates))
+
+    def resume():
+        s.store.run("update access set created=0")
+        upload = redeem(c, issue(s.store, "upload"))
+        return choices(
+            c.post("/access/submit", data={"resume": "1", "session": upload}).text
+        )
+
+    session, fields = resume()
+    assert fields == ["pick_latest", "pick_recent", "pick_middle", "pick_old"]
+    saved = c.post(
+        "/access/submit?review=1", data={"session": session, "pick_latest": "keep"}
+    )
+    assert choices(saved.text)[1] == fields[1:]
+    assert resume()[1] == fields[1:]
