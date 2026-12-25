@@ -325,7 +325,7 @@ def test_mobile_edit(review, direction, expected):
 def test_split_statement_csv():
     data = b"Transaction Date,Posted Date,Card No.,Description,Category,Debit,Credit\r\n2025-02-01,2025-02-03,0000,Example,Other,12.34,\r\n2025-02-02,2025-02-04,0000,Payment,Payment,,45.67\r\n"
     rows = statements.parse("bank.csv", data)
-    assert [(d.isoformat(), amt, name, ref) for d, amt, name, ref in rows] == [
+    assert [(d.isoformat(), amt, name, ref) for d, amt, name, ref, _ in rows] == [
         ("2025-02-01", -1234, "Example", ""),
         ("2025-02-02", 4567, "Payment", ""),
     ]
@@ -338,7 +338,7 @@ def test_csv_aliases(sep):
         + "\n"
         + sep.join(["0", '"Store, Inc."', "45.67", "02/03/2025"])
     )
-    assert statements.parse("sample.CSV", data.encode("utf-8-sig"))[0][1:] == (
+    assert statements.parse("sample.CSV", data.encode("utf-8-sig"))[0][1:4] == (
         -4567,
         "Store, Inc.",
         "",
@@ -388,7 +388,7 @@ def test_csv_picker_and_retry(review, monkeypatch):
         assert r.status_code == 503 and "Nothing was saved" in r.text
     assert not s.store.run("select 1 from statement_file")
     r = send()
-    assert r.status_code == 200 and "-10.00" in r.text
+    assert r.status_code == 200 and "-$10.00" in r.text
     assert not s.api.writes
 
 
@@ -400,3 +400,259 @@ def test_ambiguous_columns():
         statements.parse(
             "test.csv", csv, {"date": "0", "description": "0", "amount": "2"}
         )
+
+
+def statement_page(s, c, raw):
+    s.store.run("update access set created=0")
+    session = redeem(c, issue(s.store, "upload"))
+    result = c.post(
+        "/access/submit",
+        data={"account": "a", "session": session},
+        files={"files": ("sample.csv", raw)},
+    )
+    assert result.status_code == 200, result.text
+    return result.text
+
+
+def choices(page):
+    return re.search('name="session" value="([^"]+)"', page)[1], re.findall(
+        'name="(pick_[^"]+)"', page
+    )
+
+
+def test_inline_partial_save_resume_and_expiry(review):
+    from budget import actions, forms
+
+    s, c = review
+    initial = len(s.api.sent)
+    data = b"Date,Description,Amount\n2026-01-01,Sample,-40\n2026-01-03,Example,-20\n"
+    page = statement_page(s, c, data)
+    assert "Missing from Actual" in page and "without email" in page
+    session, fields = choices(page)
+    assert len(fields) == 2
+    actions.deliver(s)
+    assert len(s.api.sent) == initial
+    endpoint = "/access/submit?review=1"
+    bad = {"session": session, fields[0]: "keep", fields[1]: "correct"}
+    assert c.post(endpoint, data=bad).status_code == 409
+    response = c.post(endpoint, data={"session": session, fields[0]: "keep"})
+    assert response.status_code == 200
+    assert c.post(endpoint, data=bad).status_code == 410
+    another, left = choices(response.text)
+    assert left == fields[1:]
+    s.store.run("update review_form set expires=0")
+    forms.expire(s)
+    assert (
+        c.post(endpoint, data={"session": another, fields[1]: "add"}).status_code == 410
+    )
+    actions.deliver(s)
+    assert len(s.api.sent) == initial
+    s.store.run("update access set created=0")
+    upload = redeem(c, issue(s.store, "upload"))
+    resume = c.post("/access/submit", data={"resume": "1", "session": upload})
+    session, left = choices(resume.text)
+    assert left == fields[1:]
+    saved = c.post(endpoint, data={"session": session, left[0]: "later"})
+    assert "deferred for 7 days" in saved.text
+    s.store.run("update proposal set due=0")
+    actions.deliver(s)
+    assert len(s.api.sent) == initial and not s.api.writes
+    assert choices(statement_page(s, c, data))[1] == left
+
+
+def test_dual_date_match_and_recheck(review):
+    from budget import actions
+
+    s, c = review
+    data = b"Transaction Date,Posted Date,Description,Amount\n2026-01-01,2026-01-09,Sample,-40\n"
+    lines = statements.parse("bank.csv", data)
+    session, items = choices(statement_page(s, c, data))
+    row = s.store.run("select * from proposal where kind='missing'")[0]
+    ledger = dict(
+        id="target",
+        account="a",
+        imported_payee="Sample",
+        date="2026-01-12",
+        amount=-4000,
+    )
+    assert list(statements.compare(lines, [ledger])) == ["Matched"]
+    assert list(statements.compare(lines, [dict(ledger, date="2026-01-13")])) == [
+        "No match"
+    ]
+    assert list(
+        statements.compare(
+            lines, [ledger, dict(ledger, id="second", date="2026-01-01")]
+        )
+    ) == ["Ambiguous"]
+    s.api.existing = [ledger]
+    assert (
+        actions.apply_statement(s, "missing", json.loads(row["payload"])) == "existing"
+    )
+    assert "1 of 1 matched" in statement_page(s, c, data)
+    assert (
+        c.post(
+            "/access/submit?review=1", data={"session": session, items[0]: "add"}
+        ).status_code
+        == 409
+    )
+    assert not s.store.run("select id from proposal where state='inline'")
+    assert not s.api.writes
+
+
+def test_large_inline_selection(review):
+    s, c = review
+    data = "Date,Description,Amount\n" + "".join(
+        f"2026-01-01,Shop {i},-{i + 1}\n" for i in range(112)
+    )
+    session, items = choices(statement_page(s, c, data.encode()))
+    assert len(items) == 112
+    files = [("session", (None, session))] + [(item, (None, "keep")) for item in items]
+    saved = c.post("/access/submit?review=1", files=files)
+    assert saved.status_code == 200 and "Decisions saved · 112" in saved.text
+    assert len(s.store.run("select id from proposal where state='ignored'")) == 112
+
+
+def test_resume_previously_emailed_statement(review):
+    from budget import actions
+
+    s, c = review
+    actions.offer(s.store, "pending", "missing", dict(label="Example", bank_id="a"))
+    actions.deliver(s)
+    row = s.store.run("select * from proposal where id='pending'")[0]
+    token = actions.signed(s, row, "add")
+    upload = redeem(c, issue(s.store, "upload"))
+    response = c.post("/access/submit", data={"resume": "1", "session": upload})
+    assert "pick_pending" in response.text
+    assert not actions.decide(s, token, "add")
+
+
+def test_inline_conflict_stays_on_statement_page(review):
+    from budget import actions
+
+    s, c = review
+    initial = len(s.api.sent)
+    page = statement_page(s, c, b"Date,Description,Amount\n2026-01-01,Sample,-40\n")
+    session, items = choices(page)
+    assert c.post(
+        "/access/submit?review=1", data={"session": session, items[0]: "add"}
+    ).is_success
+    s.api.existing = [
+        dict(
+            id="other",
+            date="2026-01-02",
+            amount=-4000,
+            account="a",
+            imported_payee="Other",
+        )
+    ]
+    actions.process(s)
+    actions.deliver(s)
+    assert s.store.run("select state,kind from proposal") == [
+        dict(state="inline", kind="investigate")
+    ]
+    assert len(s.api.sent) == initial and not s.api.writes
+
+
+def test_posted_date_coverage_and_optional_fields(review):
+    s, c = review
+    s.api.existing = [
+        dict(
+            id="tx", date="2026-01-09", amount=-4000, account="a", imported_payee="Shop"
+        )
+    ]
+    raw = b"Transaction Date,Posted Date,Description,Amount\n2025-12-30,2026-01-09,Shop,-40\n"
+    session = redeem(c, issue(s.store, "upload"))
+    r = c.post(
+        "/access/submit",
+        data=dict(session=session, account="a", start="2026-01-01", end="2026-01-31"),
+        files={"files": ("sample.csv", raw)},
+    )
+    assert (
+        r.is_success
+        and "All statement transactions match" in r.text
+        and 'name="pick_' not in r.text
+    )
+    assert not s.store.run("select * from proposal")
+
+
+def test_comparison_table_totals_and_padding(review):
+    s, c = review
+
+    def entry(key, when, value, **kwargs):
+        return dict(
+            account="a", id=key, imported_payee=key, date=when, amount=value, **kwargs
+        )
+
+    s.api.existing = [
+        entry("Shop", "2026-01-01", -2500),
+        entry("Refund", "2026-01-07", 500),
+        entry("Extra", "2026-01-06", -300),
+        entry("Outside", "2026-01-02", -9000),
+        entry("Child", "2026-01-06", -1000, is_child=True),
+        entry("Removed", "2026-01-06", -900, tombstone=True),
+    ]
+    page = statement_page(
+        s, c, b"Date,Description,Amount\n2026-01-04,Shop,-25\n2026-01-07,Refund,6\n"
+    )
+    assert "2 statement entries · 3 in Actual" in page
+    assert "Unpaired Actual entries · 1" in page
+    assert "Net</th><td>-$19.00</td><td>-$23.00</td><td>$4.00</td>" in page
+    assert 'data-label="Difference">$1.00' in page
+    assert 'class="reconcile"' in page and 'name="pick_' in page
+
+
+def test_ambiguous_total_counts_ledger_once(review):
+    s, c = review
+    s.api.existing = [
+        dict(
+            account="a",
+            id="id",
+            date="2026-01-01",
+            imported_payee="Example",
+            amount=-400,
+        )
+    ]
+    page = statement_page(
+        s, c, b"Date,Description,Amount\n2026-01-01,Example,-4\n2026-01-02,Example,-4\n"
+    )
+    assert "2 statement entries · 1 in Actual" in page
+    assert "Net</th><td>-$8.00</td><td>-$4.00</td><td>-$4.00</td>" in page
+    assert 'data-label="Difference">—' in page
+
+
+def test_variance_explains_offsetting_payee_difference(review):
+    s, c = review
+    s.api.existing = [
+        dict(
+            account="a",
+            id="x",
+            date="2026-01-02",
+            amount=-1250,
+            imported_payee="<Vendor>",
+        )
+    ]
+    page = statement_page(
+        s,
+        c,
+        b"Date,Description,Amount\n2026-01-01,Store,-12.50\n2026-01-03,Other,10.00\n",
+    )
+    assert "Possible merchant name difference" in page and "&lt;Vendor&gt;" in page
+    assert "Check <strong>Other</strong>" in page
+    assert "Unpaired entries (2 statement, 1 Actual)" in page
+    assert "<Vendor>" not in page
+
+
+def test_variance_does_not_suggest_already_matched_entry(review):
+    s, c = review
+    s.api.existing = [
+        dict(
+            account="a", id="x", date="2026-01-02", amount=-1250, imported_payee="Store"
+        )
+    ]
+    page = statement_page(
+        s,
+        c,
+        b"Date,Description,Amount\n2026-01-01,Other,-12.50\n2026-01-03,Store,-12.50\n",
+    )
+    assert "already paired" in page and "Possible merchant name difference" not in page
+    assert 'value="add"' not in page

@@ -40,7 +40,11 @@ async function send(path, body, opening = false) {
         mappings.scrollIntoView({ block: "start" });
       return;
     }
+    const comparison = content.querySelector("#comparison");
+    if (comparison && result.querySelector(".reconcile"))
+      result.prepend(comparison);
     content.replaceChildren(...result.childNodes);
+    updateCount();
     document.title =
       (content.querySelector("h1,h2")?.textContent || "Review") +
       " · Actual Budget";
@@ -52,7 +56,7 @@ async function send(path, body, opening = false) {
       opening
         ? "Unable to open the review. Try the latest link from your email."
         : body.has("files")
-          ? "The comparison response was interrupted. Check for a review email before retrying."
+          ? "The comparison was interrupted. Reopen statement access to resume a pending review or retry the upload."
           : "We couldn’t confirm the result. Check the transaction before submitting again.",
     );
   } finally {
@@ -60,15 +64,44 @@ async function send(path, body, opening = false) {
     if (button) button.disabled = false;
   }
 }
+function updateCount() {
+  const count = content.querySelector("#selected-count");
+  if (!count) return;
+  const selected = [...content.querySelectorAll(".choice select")].filter(
+    (input) => input.value,
+  ).length;
+  count.textContent = selected + " selected";
+  count.nextElementSibling.disabled = !selected;
+}
+function filterRows() {
+  const query = document.getElementById("find-row").value.trim().toLowerCase();
+  const kind = document.getElementById("row-filter").value;
+  let visible = 0;
+  for (const row of content.querySelectorAll(".reconcile tbody tr")) {
+    row.hidden = !!(
+      (kind && row.dataset.kind !== kind) ||
+      !row.textContent.toLowerCase().includes(query)
+    );
+    if (!row.hidden) visible++;
+  }
+  document.getElementById("no-rows").hidden = visible > 0;
+}
+content.addEventListener("input", (event) => {
+  if (event.target.id === "find-row") filterRows();
+});
 content.addEventListener("change", (event) => {
+  if (event.target.id === "row-filter") filterRows();
+  if (event.target.matches(".choice select")) updateCount();
   if (["files", "manual_csv"].includes(event.target.name))
     content.querySelector("#mappings")?.replaceChildren();
 });
 content.addEventListener("click", (event) => {
-  if (event.target.id === "bulk")
-    content
-      .querySelectorAll("[data-import]")
-      .forEach((input) => (input.value = "add"));
+  if (event.target.id === "bulk") {
+    content.querySelectorAll("[data-import]").forEach((input) => {
+      if (!input.value && !input.closest("[hidden]")) input.value = "add";
+    });
+    updateCount();
+  }
 });
 content.addEventListener("submit", (event) => {
   event.preventDefault();

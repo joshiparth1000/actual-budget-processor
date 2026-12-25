@@ -12,7 +12,7 @@ from .log import log
 from .patterns import digest
 from .recurring import advance, overlaps
 from .rules import ZONE, norm, protected, shift
-from .statements import matches
+from .statements import WINDOW_DAYS, Line, matches
 
 CHOICES = {
     "schedule": {
@@ -72,9 +72,10 @@ def decide(s, token, action):
 
 
 def record(db, row, action, now):
-    state = {"keep": "ignored", "later": "pending"}.get(action, "queued")
+    state = {"keep": "ignored", "later": row["state"]}.get(action, "queued")
     db.execute(
-        "update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=? where id=?",
+        """update proposal set state=?,due=?,version=version+1,issued=null,decision=?,decided=?,
+        payload=case when state='inline' then json_set(payload,'$.inline',1) else payload end where id=?""",
         (state, now + 604800 if action == "later" else now, action, now, row["id"]),
     )
 
@@ -216,18 +217,29 @@ def apply_schedule(s, p):
 def apply_statement(s, kind, p):
     account = p["account"]
     when = p["date"]
+    posted = p.get("posted") or when
 
     def lookup():
         return [
             x
-            for x in s.api.lookup(account, shift(when, -3), shift(when, 3))
+            for x in s.api.lookup(
+                account,
+                shift(min(when, posted), -WINDOW_DAYS),
+                shift(max(when, posted), WINDOW_DAYS),
+            )
             if x.get("account") == account
             and not x.get("tombstone")
             and not x.get("error")
         ]
 
     ledger = lookup()
-    line = (date.fromisoformat(when), p["amount"], p["merchant"], p["bank_id"])
+    line = Line(
+        date.fromisoformat(when),
+        p["amount"],
+        p["merchant"],
+        p["bank_id"],
+        date.fromisoformat(posted),
+    )
     status, target = next(matches([line], ledger))
     if status == "Matched":
         return (
@@ -254,7 +266,7 @@ def apply_statement(s, kind, p):
         value = p["target"]
     else:
         key = "imported_id"
-        value = p["bank_id"] or "statement:" + digest(json.dumps(line, default=str))
+        value = p["bank_id"] or "statement:" + digest(json.dumps(line[:4], default=str))
         if status != "No match" or any(
             x.get("imported_id") == value or x.get("amount") == p["amount"]
             for x in ledger
@@ -307,9 +319,11 @@ def process(s):
             failures += 1
             log("proposal_failed", kind=row["kind"], error=type(exc).__name__)
             if row["attempts"] + 1 >= s.store.limits.attempts:
+                p.pop("suggestion", None)
+                p.pop("reason", None)
                 p["label"] += " · Retries exhausted. Verify the result in Actual."
                 s.store.run(
-                    "update proposal set kind='investigate',state='pending',payload=?,issued=null,attempts=attempts+1 where id=?",
+                    "update proposal set kind='investigate',state=case when json_extract(payload,'$.inline')=1 then 'inline' else 'pending' end,payload=?,issued=null,attempts=attempts+1 where id=?",
                     (json.dumps(p), row["id"]),
                 )
                 continue
@@ -334,11 +348,13 @@ def process(s):
                 ),
             )
         if result == "conflict":
+            p.pop("suggestion", None)
+            p.pop("reason", None)
             p["label"] += (
                 " · Actual changed or may contain a duplicate. Investigate manually."
             )
             s.store.run(
-                "update proposal set kind='investigate',state='pending',payload=?,issued=null where id=?",
+                "update proposal set kind='investigate',state=case when json_extract(payload,'$.inline')=1 then 'inline' else 'pending' end,payload=?,issued=null where id=?",
                 (json.dumps(p), row["id"]),
             )
         else:

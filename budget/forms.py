@@ -1,4 +1,4 @@
-"""One email capability per immutable set of recommendation versions."""
+"""Single-use review sessions bound to immutable proposal versions."""
 
 import hmac
 import json
@@ -79,6 +79,9 @@ def expire(s):
     with closing(s.store.connect()) as db, db:
         db.execute("begin immediate")
         now = time.time()
+        db.execute(
+            "delete from review_form where id like 'inline:%' and expires<=?", (now,)
+        )
         for row in db.execute(
             "select members,session,expires from review_form where expires<=?",
             (now,),
@@ -113,15 +116,15 @@ def expire(s):
             log("expired_form_cleanup_failed", error=type(exc).__name__)
 
 
-def pending(db, members):
+def pending(db, members, *, inline=False):
     now = time.time()
     return {
         r["id"]: r
         for r in db.execute(
             """select p.* from json_each(?) m join proposal p
     on p.id=json_extract(m.value,'$[0]') and p.version=json_extract(m.value,'$[1]')
-    and p.kind=json_extract(m.value,'$[2]') where p.state='pending' and p.due<=? and p.issued is not null order by m.key""",
-            (members, now),
+    and p.kind=json_extract(m.value,'$[2]') where p.state=? and p.due<=? and (? or p.issued is not null) order by m.key""",
+            (members, "inline" if inline else "pending", now, inline),
         )
     }
 
@@ -162,6 +165,151 @@ def render(s, token):
     )
     title = actions.TITLES[group]
     dry = "" if s.live else "<strong>Dry run · Actual will stay unchanged.</strong>"
+    return (
+        f"""<h1>{escape(title)}</h1>{dry}<p>Choose only the items you want to act on. The rest stay pending. Save within 15 minutes. {follow_up(group)}</p>"""
+        + choice_form(rows, session)
+    )
+
+
+def money(value):
+    if value is None:
+        return "—"
+    return f"{'-' if value < 0 else ''}${abs(value) / 100:,.2f}"
+
+
+def comparison_table(lines, ledger, comparison, complete):
+    """Use the export span plus linked entries, never the entire lookup buffer."""
+    start, end = complete or (
+        min(line.date for line in lines).isoformat(),
+        max(line.posted or line.date for line in lines).isoformat(),
+    )
+    linked = {target["id"] for _, target in comparison if target is not None}
+    extra = [
+        x
+        for x in ledger
+        if not (x.get("is_child") or x.get("tombstone") or x.get("error"))
+        and start <= x["date"] <= end
+        and x["id"] not in linked
+    ]
+    actual = [x["amount"] for x in ledger if x["id"] in linked] + [
+        x["amount"] for x in extra
+    ]
+    statement = [line.amount for line in lines]
+
+    def totals(values):
+        return (
+            sum(v for v in values if v < 0),
+            sum(v for v in values if v > 0),
+            sum(values),
+        )
+
+    rows = "".join(
+        f'<tr><th scope="row">{label}</th><td>{money(left)}</td><td>{money(right)}</td><td>{money(left - right)}</td></tr>'
+        for label, left, right in zip(
+            ("Debits", "Credits", "Net"), totals(statement), totals(actual), strict=True
+        )
+    )
+    unpaired = [
+        line.amount
+        for line, (_, target) in zip(lines, comparison, strict=True)
+        if target is None
+    ]
+    paired_delta = sum(
+        line.amount - target["amount"]
+        for line, (_, target) in zip(lines, comparison, strict=True)
+        if target is not None
+    )
+    drivers = []
+    if any(
+        target is not None and target["amount"] != line.amount
+        for line, (_, target) in zip(lines, comparison, strict=True)
+    ):
+        drivers.append(
+            f"Amount differences on paired transactions contribute <strong>{money(paired_delta)}</strong>. Check these first."
+        )
+    if unpaired or extra:
+        delta = sum(unpaired) - sum(x["amount"] for x in extra)
+        drivers.append(
+            f"Unpaired entries ({len(unpaired)} statement, {len(extra)} Actual) contribute <strong>{money(delta)}</strong>. Compare payee names and posting dates before importing."
+        )
+    gap = sum(statement) - sum(actual)
+    if not gap and (drivers or any(status != "Matched" for status, _ in comparison)):
+        drivers.append(
+            "The net totals balance, but individual transactions still need review."
+        )
+    if gap:
+        candidates = [
+            line.name
+            for line, (_, target) in zip(lines, comparison, strict=True)
+            if line.amount - (target["amount"] if target else 0) == gap
+        ]
+        candidates.extend(
+            x.get("imported_payee") or "Actual entry"
+            for x in extra
+            if -x["amount"] == gap
+        )
+        if len(candidates) == 1:
+            drivers.append(
+                f"Check <strong>{escape(candidates[0])}</strong>. Its difference equals the net gap. Other differences may cancel out."
+            )
+    analysis = (
+        "<h3>What to check</h3><ul>"
+        + "".join(f"<li>{msg}</li>" for msg in drivers)
+        + "</ul>"
+        if drivers
+        else ""
+    )
+    detail = ""
+    if extra and not complete:
+        entries = "".join(
+            f"<tr><td>{escape(x['date'])}</td><td>{escape(x.get('imported_payee') or 'Actual transaction')}</td><td>{money(x['amount'])}</td></tr>"
+            for x in sorted(extra, key=lambda x: x["date"], reverse=True)
+        )
+        detail = f"""<details><summary>Unpaired Actual entries · {len(extra)}</summary>
+        <p>These may include ambiguous matches or entries outside a partial export.</p>
+        <div class="table-scroll"><table><thead><tr><th>Date</th><th>Merchant</th><th>Actual</th></tr></thead><tbody>{entries}</tbody></table></div></details>"""
+    return f"""<p>{start} to {end} · {len(statement)} statement entries · {len(actual)} in Actual</p>
+    <div class="table-scroll"><table class="compare"><thead><tr><th>USD</th><th>Statement</th><th>Actual</th><th>Difference</th></tr></thead>
+    <tbody>{rows}</tbody></table></div>
+    <p class="hint">Difference = statement minus Actual. Includes Actual entries in this period and matches just outside it. A partial export can leave a difference.</p>{analysis}{detail}"""
+
+
+def discrepancy_row(p, kind, control):
+    name = escape(p.get("merchant") or p["label"])
+    when = escape(p.get("date") or p.get("actual_date", ""))
+    if p.get("posted") and p["posted"] != p.get("date"):
+        when += f" · Posted {escape(p['posted'])}"
+    if p.get("actual_date") and p["actual_date"] != p.get("date") and p.get("date"):
+        when += f" · Actual {escape(p['actual_date'])}"
+    amount = p.get("amount")
+    actual = p.get("actual_amount", p.get("before"))
+    reason = p.get("reason") or p["label"]
+    if "reason" not in p and " · " in reason:
+        reason = reason.rsplit(" · ", 1)[-1]
+    difference = None
+    if actual is not None:
+        difference = (amount or 0) - actual
+    elif kind == "missing":
+        difference = amount
+    cells = "".join(
+        f'<td data-label="{title}">{money(value)}</td>'
+        for title, value in (
+            ("Statement", amount),
+            ("Actual", actual),
+            ("Difference", difference),
+        )
+    )
+    hint = (
+        f'<span class="advice">{escape(p["suggestion"])}</span>'
+        if p.get("suggestion")
+        else ""
+    )
+    return f"""<tr class="choice" data-kind="{kind}"><th scope="row"><strong>{name}</strong>
+    <span>{when}</span><span>{escape(p.get("account_name", ""))}</span><span class="reason">{escape(reason)}</span>{hint}</th>
+    {cells}<td>{control}</td></tr>"""
+
+
+def choice_form(rows, session, *, inline=False):
     fields = []
     count = 0
     for row in rows.values():
@@ -169,22 +317,98 @@ def render(s, token):
         eligible = row["kind"] == "missing" and p.get("bank_id")
         attr = "data-import" if eligible else ""
         count += bool(eligible)
+        choices = actions.CHOICES[row["kind"]]
+        if inline:
+            choices = {**choices, "later": "Defer for 7 days"}
         options = "".join(
-            f'<option value="{a}">{label}</option>'
-            for a, label in actions.CHOICES[row["kind"]].items()
+            f'<option value="{a}">{label}</option>' for a, label in choices.items()
         )
+        label = escape(p["label"])
+        control = f'<select {attr} aria-label="{label}" name="pick_{escape(row["id"])}"><option value="">Leave pending</option>{options}</select>'
         fields.append(
-            f'<section class="choice"><label>{escape(p["label"])}<select {attr} name="pick_{escape(row["id"])}"><option value="">Leave pending</option>{options}</select></label></section>'
+            discrepancy_row(p, row["kind"], control)
+            if inline
+            else f'<section class="choice"><label>{label}{control}</label></section>'
         )
+    body = "".join(fields)
+    if inline:
+        filters = "".join(
+            f'<option value="{kind}">{title} ({size})</option>'
+            for kind, title in (
+                ("correction", "Amount differences"),
+                ("missing", "Missing from Actual"),
+                ("investigate", "Check manually"),
+            )
+            if (size := sum(r["kind"] == kind for r in rows.values()))
+        )
+        body = f"""<div class="grid"><label>Find a transaction<input id="find-row" type="search" placeholder="Merchant, date or amount"></label>
+        <label>Show<select id="row-filter"><option value="">All discrepancies ({len(rows)})</option>{filters}</select></label></div>
+        <p class="hint">A dash means no confirmed counterpart. Reviewed leaves Actual unchanged.</p>
+        <table class="reconcile"><thead><tr><th>Transaction</th><th>Statement</th><th>Actual</th><th>Difference</th><th>Action</th></tr></thead><tbody>{body}</tbody></table>
+        <p hidden id="no-rows">No matching discrepancies. Try another search or filter.</p>"""
     bulk = (
         ""
         if count < 2
         else f'<button type="button" id="bulk">Select {count} eligible imports</button>'
     )
-    return f"""<h1>{escape(title)}</h1>{dry}<p>Choose only the items you want to act on. The rest stay pending. Save within 15 minutes. {follow_up(group)}</p>
-    <form method="post" action="/access/submit?review=1">
-    <input type="hidden" name="session" value="{session}">{bulk}{"".join(fields)}
-    <footer><button class="primary">Save selections</button></footer></form>"""
+    counter = (
+        '<span id="selected-count" aria-live="polite">0 selected</span>'
+        if inline
+        else ""
+    )
+    return f"""<form method="post" action="/access/submit?review=1">
+    <input type="hidden" name="session" value="{session}">{bulk}{body}
+    <footer>{counter}<button class="primary">Save selections</button></footer></form>"""
+
+
+STATEMENT_PENDING = """kind in ('missing','correction','investigate') and state in ('pending','inline') and due<=unixepoch()"""
+
+
+def statement_review(db, s, ids=None):
+    """Claim only the compared rows, or all outstanding statement rows on explicit resume."""
+    if ids is not None and not ids:
+        return ""
+    clause = " and id in (select value from json_each(?))" if ids is not None else ""
+    args = (json.dumps(ids),) if ids is not None else ()
+    db.execute(
+        f"""update proposal set state='inline',issued=null,version=version+1
+        where {STATEMENT_PENDING}{clause} and state='pending'""",
+        args,
+    )
+    rows = {
+        row["id"]: row
+        for row in db.execute(
+            f"""select * from proposal where {STATEMENT_PENDING}{clause}
+        order by case kind when 'correction' then 0 when 'missing' then 1 else 2 end,
+        json_extract(payload,'$.date') desc,id limit 3001""",
+            args,
+        )
+    }
+    notice = ""
+    if len(rows) > 3000:
+        rows.popitem()
+        notice = "<p>Showing 3,000 items. Use Resume review after saving to see additional items.</p>"
+    return notice + inline_form(db, s, rows)
+
+
+def inline_form(db, s, rows):
+    if not rows:
+        return ""
+    session = secrets.token_urlsafe(32)
+    members = json.dumps([[r["id"], r["version"], r["kind"]] for r in rows.values()])
+    db.execute(
+        "insert into review_form(id,members,expires,session) values(?,?,?,?)",
+        (
+            "inline:" + secrets.token_hex(12),
+            members,
+            time.time() + 900,
+            session_hash(s, session),
+        ),
+    )
+    return f"""<h2>Review discrepancies · {len(rows)}</h2>
+    <p>Choose actions and save within 15 minutes. Unselected items stay pending without email. Return through statement access and choose Resume review.</p>""" + choice_form(
+        rows, session, inline=True
+    )
 
 
 def save(s, data, wake):
@@ -197,8 +421,12 @@ def save(s, data, wake):
             (session_hash(s, session), time.time()),
         ).fetchone()
         if not form:
-            raise HTTPException(410, "This session has expired or was already used.")
-        rows = pending(db, form[1])
+            raise HTTPException(
+                410,
+                "This session has expired or was already used. For statements, request a new upload link and select Resume review.",
+            )
+        inline = form[0].startswith("inline:")
+        rows = pending(db, form[1], inline=inline)
         for field, action in data.items():
             if not action:
                 continue
@@ -213,15 +441,33 @@ def save(s, data, wake):
                     409,
                 )
             selected.append((row, action))
+        if inline and not selected:
+            raise HTTPException(
+                422,
+                "Choose at least one action to save. Leave the page to resume later.",
+            )
         now = time.time()
         for row, action in selected:
             actions.record(db, row, action, now)
-        group = requeue(db, form[1], now)
+        if inline:
+            remaining = pending(db, form[1], inline=True)
+            next_form = inline_form(db, s, remaining)
+        else:
+            group = requeue(db, form[1], now)
         db.execute("delete from review_form where id=?", (form[0],))
     for row, action in selected:
         log("proposal_decided", kind=row["kind"], action=action)
-    if wake:
-        wake()
+    if wake and selected:
+        try:
+            wake()
+        except Exception as exc:
+            log("proposal_wake_failed", error=type(exc).__name__)
     dry = "" if s.live else "<p>Dry run. Actual remains unchanged.</p>"
+    if inline:
+        deferred = sum(action == "later" for _, action in selected)
+        note = f"<p>{deferred} deferred for 7 days.</p>" if deferred else ""
+        return f"<h2>Decisions saved · {len(selected)}</h2>{dry}{note}" + (
+            next_form or "<p>No more items to review in this comparison.</p>"
+        )
     note = follow_up(group) if len(rows) > len(selected) else ""
     return f"<h2>Decisions saved · {len(selected)}</h2>{dry}<p>{len(rows) - len(selected)} left pending. {note}</p>"

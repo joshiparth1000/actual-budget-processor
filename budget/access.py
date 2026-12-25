@@ -131,7 +131,7 @@ def column_picker(index, choice):
     return f"""<section id="columns-{index}" data-columns>
         <h2>Choose columns for file {index + 1}</h2>
         <p>Use the purchase date and merchant description. Select one signed amount or both money columns. Leave unused columns blank.</p>
-        <div class="grid">{select("date", "Date")}{select("description", "Description")}</div>
+        <div class="grid">{select("date", "Purchase date")}{select("posted", "Posted date (optional)")}{select("description", "Description")}</div>
         {select("amount", "Signed amount")}
         <label class="check"><input type="checkbox" name="{prefix}reverse" value="yes">Spending is positive in the signed amount column</label>
         <div class="grid">{select("debit", "Debit (money out)")}{select("credit", "Credit (money in)")}</div>
@@ -151,7 +151,7 @@ def mount(app, s, wake):
 
     @app.get("/upload", response_class=HTMLResponse)
     def upload():
-        return '<h1>Compare statements</h1><section><h2>Open a private session</h2><p>Get a single-use link in your review inbox to compare your bank statement with Actual.</p><form method="post"><button class="primary">Email me a link</button></form></section>'
+        return '<h1>Compare statements</h1><section><h2>Open a private session</h2><p>Get a single-use link to upload a statement or resume a review. Review discrepancies on the same page.</p><form method="post"><button class="primary">Email me a link</button></form></section>'
 
     @app.post("/upload", response_class=HTMLResponse)
     async def request_link(request: Request):
@@ -197,7 +197,6 @@ def mount(app, s, wake):
             raise HTTPException(
                 503, "Could not reach Actual. Reopen the email link to retry."
             ) from exc
-        now = time.time()
         session = secrets.token_urlsafe(32)
         now = time.time()
         store.run(
@@ -207,8 +206,20 @@ def mount(app, s, wake):
         row = check(store, session)
         prefix = f'<form method="post" action="/access/submit" enctype="multipart/form-data"><input type="hidden" name="session" value="{session}">'
         if row["purpose"] == "upload":
+            count = store.run(
+                f"select count(*) n from proposal where {forms.STATEMENT_PENDING}"
+            )[0]["n"]
+            resume = (
+                (
+                    prefix
+                    + f'<section><h2>Unfinished statement review</h2><input type="hidden" name="resume" value="1"><button>Resume review · {count} pending</button></section></form>'
+                )
+                if count
+                else ""
+            )
             return (
-                prefix
+                resume
+                + prefix
                 + f"""<h1>Compare statements</h1><p>Upload your statement within 15 minutes. Known OFX/QFX accounts are matched automatically.</p>
             <section><h2>Statement details</h2>
             <label>Account<select name="account"><option value="">Use previously confirmed OFX/QFX account</option>{options(refs["accounts"])}</select></label>
@@ -219,7 +230,7 @@ def mount(app, s, wake):
             <section><details><summary>Check a complete statement (optional)</summary>
             <div class="grid"><label>Start date<input type="date" name="start"></label><label>End date<input type="date" name="end"></label></div>
             <label>Signed net total (optional)<input name="net" placeholder="Example -42.50"></label>
-            <p class="hint">Enter both dates to flag unmatched entries. Add a total to verify the file.</p></details></section>
+            <p class="hint">Use the statement period based on posting dates to flag unmatched entries. Add a total to verify the file.</p></details></section>
             <button class="primary">Compare with Actual</button></form>"""
             )
         return edit_form(prefix, json.loads(row["payload"]), refs, s.live)
@@ -227,19 +238,23 @@ def mount(app, s, wake):
     @app.post("/access/submit", response_class=HTMLResponse)
     async def submit(request: Request):
         if "review" in request.query_params:
-            guard(request, 32768)
-            async with request.form(max_fields=101, max_files=0) as form:
+            guard(request, 1000000)
+            async with request.form(
+                max_fields=3001, max_files=0, max_part_size=256
+            ) as form:
                 if len(form.multi_items()) != len(form):
                     raise HTTPException(400)
                 return await run_in_threadpool(forms.save, s, dict(form), wake)
         guard(request, 5100000)
-        async with request.form(max_files=5, max_fields=36, max_part_size=2048) as form:
+        async with request.form(max_files=5, max_fields=41, max_part_size=2048) as form:
             session = form.get("session", "")
             if not isinstance(session, str):
                 raise HTTPException(400)
             row = await run_in_threadpool(check, store, session)
             try:
                 if row["purpose"] == "upload":
+                    if form.get("resume") == "1":
+                        return await run_in_threadpool(resume_statement, session)
                     if not isinstance(form.get("account"), str):
                         raise ValueError
                     files = []
@@ -281,6 +296,16 @@ def mount(app, s, wake):
                 raise HTTPException(
                     422, "Check the fields or statement format and try again."
                 ) from exc
+
+    def resume_statement(session):
+        with closing(store.connect()) as db, db:
+            consume(db, session)
+            result = forms.statement_review(db, s)
+            if not result:
+                raise HTTPException(
+                    409, "No pending statements. You can upload another file."
+                )
+        return "<h1>Statement review</h1>" + result
 
     def report(session, account, files, start, end, net):
         if not files:
@@ -341,7 +366,8 @@ def mount(app, s, wake):
         if account not in accounts or (mapped and mapped[0]["account"] != account):
             raise HTTPException(422, "Select the correct account for these files.")
         account_name = accounts[account]
-        days = [x[0] for x in lines]
+        coverage = [line.posted or line.date for line in lines]
+        days = [line.date for line in lines] + coverage
         if len(lines) > 3000 or (max(days) - min(days)).days > 730:
             raise ValueError
         if not all(isinstance(v, str) for v in (start, end, net)):
@@ -351,15 +377,19 @@ def mount(app, s, wake):
         complete = None
         if start or end:
             first, last = statements.day(start), statements.day(end)
-            if first > min(days) or last < max(days) or (last - first).days > 730:
+            if (
+                first > min(coverage)
+                or last < max(coverage)
+                or (last - first).days > 730
+            ):
                 raise ValueError
             complete = (first.isoformat(), last.isoformat())
             days.extend([first, last])
         try:
             ledger = s.api.lookup(
                 account,
-                (min(days) - timedelta(days=3)).isoformat(),
-                (max(days) + timedelta(days=3)).isoformat(),
+                (min(days) - timedelta(days=statements.WINDOW_DAYS)).isoformat(),
+                (max(days) + timedelta(days=statements.WINDOW_DAYS)).isoformat(),
             )
         except httpx.HTTPError as exc:
             raise HTTPException(
@@ -395,28 +425,64 @@ def mount(app, s, wake):
                     "insert or ignore into statement_file values(?,?,unixepoch())",
                     (account, h),
                 ).rowcount
-            if fresh:
-                for key, kind, payload in proposals:
-                    payload["label"] = account_name + " · " + payload["label"]
+            ids = {key for key, _, _ in proposals}
+            # Retire stale offers only for specific statement lines checked again.
+            checked = {
+                (line.date.isoformat(), line.amount, line.name, line.bank_id)
+                for line in lines
+            }
+            for old in db.execute(
+                """select id,payload from proposal where state in ('pending','inline')
+                 and kind in ('missing','correction','investigate') and json_extract(payload,'$.account')=?""",
+                (account,),
+            ).fetchall():
+                if old["id"] in ids:
+                    continue
+                prior = json.loads(old["payload"])
+                identity = tuple(
+                    prior.get(field)
+                    for field in ("date", "amount", "merchant", "bank_id")
+                )
+                if identity in checked:
                     db.execute(
-                        "insert or ignore into proposal(id,kind,payload) values(?,?,?)",
-                        (key, kind, json.dumps(payload)),
+                        "update proposal set state='superseded',version=version+1,issued=null,payload='{}' where id=?",
+                        (old["id"],),
                     )
+            for key, kind, payload in proposals:
+                payload["account_name"] = account_name
+                payload["label"] = account_name + " · " + payload["label"]
+                db.execute(
+                    """insert into proposal(id,kind,payload,state) values(?,?,?,'inline')
+                    on conflict(id) do update set kind=excluded.kind,version=version+1,payload=excluded.payload,state='inline',issued=null
+                    where proposal.state='superseded' or (proposal.state in ('inline','pending') and proposal.payload!=excluded.payload
+                    and (excluded.kind='investigate' or proposal.kind=excluded.kind))""",
+                    (key, kind, json.dumps(payload)),
+                )
+            review = forms.statement_review(db, s, sorted(ids))
             if complete:
                 db.execute(
                     """update pause set until=unixepoch() where until is null and item in (select id from item where account=? and state='pending' and json_extract(payload,'$.date') between ? and ?)""",
                     (account, *complete),
                 )
-        if wake and (fresh or complete):
+        if wake and complete:
             wake()
-        log("statements_compared", count=len(lines), matched=results.count("Matched"))
-        return (
-            f"<h2>{html.escape(account_name)} · {results.count('Matched')} of {len(lines)} matched</h2><p>No changes made to Actual.</p><p>{len(proposals)} discrepancies. {'New exceptions will be emailed for review.' if fresh else 'Already processed.'}</p>"
-            + "".join(
-                f"<p>{day} · {html.escape(name)} · {amount / 100:.2f} · {status}</p>"
-                for (day, amount, name, _), status in zip(lines, results, strict=True)
-                if status != "Matched"
-            )
+        matched = results.count("Matched")
+        log(
+            "statements_compared",
+            count=len(lines),
+            matched=matched,
+            discrepancies=len(proposals),
+        )
+        repeat = (
+            "" if fresh else "<p>Already processed · showing the latest comparison.</p>"
+        )
+        summary = f"""<h1>Statement comparison</h1><section id="comparison" class="summary"><strong>{html.escape(account_name)}</strong>
+        <h2>{matched} of {len(lines)} matched</h2>{forms.comparison_table(lines, ledger, comparison, complete)}<p>No changes made to Actual.</p>{repeat}</section>"""
+        if not proposals:
+            return summary + "<p>All statement transactions match.</p>"
+        return summary + (
+            review
+            or "<p>These discrepancies have already been reviewed or deferred.</p>"
         )
 
     def edit(row, session, form):

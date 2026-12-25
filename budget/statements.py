@@ -7,8 +7,24 @@ from collections import Counter
 from datetime import date, datetime
 from decimal import Decimal
 from html import unescape
+from typing import NamedTuple
 
 from .rules import norm, protected
+
+WINDOW_DAYS = 3
+
+
+class Line(NamedTuple):
+    date: date
+    amount: int
+    name: str
+    bank_id: str
+    posted: date | None = None
+
+    def near(self, other):
+        return abs((self.date - other).days) <= WINDOW_DAYS or (
+            self.posted is not None and abs((self.posted - other).days) <= WINDOW_DAYS
+        )
 
 
 def cents(value):
@@ -41,6 +57,8 @@ COLUMNS = {
         "Txn Date",
         "Purchase Date",
         "Date",
+    ),
+    "posted": (
         "Posted Date",
         "Post Date",
         "Posting Date",
@@ -120,7 +138,9 @@ def resolve_columns(headers, mapping):
         selected = {k: int(v) for k, v in mapping.items() if k in COLUMNS and v != ""}
         if any(not 0 <= i < len(headers) for i in selected.values()):
             raise StatementError("Choose valid CSV columns.")
-    valid = set(selected) in (
+    if "date" not in selected and "posted" in selected:
+        selected["date"] = selected.pop("posted")
+    valid = (set(selected) - {"posted"}) in (
         {"date", "description", "amount"},
         {"date", "description", "debit", "credit"},
     )
@@ -171,7 +191,10 @@ def csv_lines(text, mapping):
                     f"{location} needs a description of up to 250 characters."
                 )
             try:
-                when = day(row["date"])
+                posted = day(row["posted"]) if row.get("posted") else None
+                when = day(row["date"]) if row["date"] else posted
+                if not when:
+                    raise ValueError
             except ValueError as exc:
                 raise StatementError(
                     f"{location} needs a date in YYYY-MM-DD or MM/DD/YYYY format."
@@ -195,7 +218,7 @@ def csv_lines(text, mapping):
                 raise StatementError(
                     f"{location} needs {hint} with at most two decimal places."
                 ) from exc
-            yield when, amount, name, row.get("fitid", "")
+            yield Line(when, amount, name, row.get("fitid", ""), posted)
     except csv.Error as exc:
         raise StatementError(f"Check CSV quoting near row {reader.line_num}.") from exc
 
@@ -223,12 +246,14 @@ def parse(filename, data, mapping=None):
                     r"<(\w+)>([^<\r\n]+)", re.split("</STMTTRN>", block, flags=re.I)[0]
                 )
             }
+            posted = day(fields["DTPOSTED"][:8])
             result.append(
-                (
-                    day(fields["DTPOSTED"][:8]),
+                Line(
+                    day((fields.get("DTUSER") or fields["DTPOSTED"])[:8]),
                     cents(fields["TRNAMT"]),
                     fields.get("NAME") or fields["MEMO"],
                     fields["FITID"],
+                    posted,
                 )
             )
     ids = [x[3] for x in result if x[3]]
@@ -271,19 +296,18 @@ def matches(lines, ledger):
             (date.fromisoformat(x["date"]), i)
         )
     candidates = []
-    for when, amount, name, bank_id in lines:
+    for raw in lines:
+        line = Line(*raw)
+        _, amount, name, bank_id = line[:4]
         matches = by_id.get(bank_id, []) if bank_id else []
         if not matches:
-            matches = [
-                i
-                for day, i in by_name.get(norm(name), [])
-                if abs((when - day).days) <= 3
-            ]
+            matches = [i for day, i in by_name.get(norm(name), []) if line.near(day)]
             matches = [i for i in matches if ledger[i]["amount"] == amount] or matches
         candidates.append(matches)
 
     counts = Counter(i for group in candidates for i in group)
-    for (_, amount, _, bank_id), group in zip(lines, candidates, strict=True):
+    for raw, group in zip(lines, candidates, strict=True):
+        _, amount, _, bank_id = raw[:4]
         if not group:
             yield "No match", None
         elif len(group) > 1 or counts[group[0]] > 1:
@@ -305,27 +329,60 @@ def compare(lines, ledger):
         yield status
 
 
+def suggest_variance(line, status, target, kind, repeats, nearby, linked):
+    """Describe evidence only. Suggestions never decide or link transactions."""
+    if repeats > 1:
+        return f"{repeats} statement rows share this date, amount and merchant. Check whether these are separate purchases or overlapping exports."
+    if status == "Ambiguous":
+        return "More than one pairing is possible. Compare the posting dates and bank references before counting this entry."
+    if status == "Conflicting bank identifiers":
+        return "Bank references differ. Verify both entries in the bank export before treating them as one purchase."
+    if status == "Amount differs":
+        if line.amount * target["amount"] < 0:
+            return "The signs are opposite. Check for a refund or reversed debit and credit columns."
+        if protected(target):
+            return "Actual protects this entry. Check for a split, transfer or locked transaction before editing."
+        return "Compare the settled amount with the original charge. A tip, fee or adjusted authorization may explain the difference."
+    available = [x for x in nearby if x.get("id") not in linked]
+    if len(available) == 1:
+        other = available[0]
+        name = other.get("imported_payee") or "an unnamed entry"
+        return f"Possible merchant name difference. Actual has the same amount for {name} on {other['date']}. Verify the payee before importing."
+    if available:
+        return f"{len(available)} unpaired Actual entries have the same amount near these dates. Check their payees before importing."
+    if nearby:
+        return "A nearby Actual entry with this amount is already paired. Check for a repeated charge or duplicate statement line."
+    if kind == "missing":
+        return "No nearby entry with this amount. Check other accounts and late postings before choosing Import."
+    return "Check the bank reference and transaction date in Actual."
+
+
 def discrepancies(account, lines, ledger, complete=None, *, comparison=None):
     from .patterns import digest
 
-    seen = set()
     by_amount = {}
     for x in ledger:
-        by_amount.setdefault(x.get("amount"), set()).add(date.fromisoformat(x["date"]))
-    occurrences = Counter((d, a, norm(n)) for d, a, n, _ in lines)
-    references = Counter(key for _, _, _, key in lines if key)
+        if not (x.get("is_child") or x.get("tombstone") or x.get("error")):
+            by_amount.setdefault(x["amount"], []).append(
+                (date.fromisoformat(x["date"]), x)
+            )
+    occurrences = Counter((r[0], r[1], norm(r[2])) for r in lines)
+    references = Counter(r[3] for r in lines if r[3])
     if comparison is None:
-        comparison = matches(lines, ledger)
+        comparison = list(matches(lines, ledger))
+    seen = {target.get("id") for _, target in comparison if target}
     for line, (status, target) in zip(lines, comparison, strict=True):
-        day, amount, name, bank_id = line
-        if target:
-            seen.add(target.get("id"))
+        line = Line(*line)
+        day, amount, name, bank_id = line[:4]
         if status == "Matched":
             continue
+        nearby = [x for d, x in by_amount.get(amount, ()) if line.near(d)]
+        repeats = occurrences[day, amount, norm(name)]
         kind = "investigate"
         payload = dict(
             account=account,
             date=day.isoformat(),
+            posted=line.posted.isoformat() if line.posted else None,
             merchant=name,
             amount=amount,
             bank_id=bank_id,
@@ -333,18 +390,16 @@ def discrepancies(account, lines, ledger, complete=None, *, comparison=None):
         if (
             status == "No match"
             and amount
-            and occurrences[day, amount, norm(name)] == 1
+            and repeats == 1
             and references[bank_id] <= 1
-            and not any(
-                abs((other - day).days) <= 3 for other in by_amount.get(amount, ())
-            )
+            and not nearby
         ):
             kind = "missing"
         if (
             status == "Amount differs"
             and references[bank_id] <= 1
-            and occurrences[day, amount, norm(name)] == 1
-            and abs((date.fromisoformat(target["date"]) - day).days) <= 3
+            and repeats == 1
+            and line.near(date.fromisoformat(target["date"]))
             and not protected(target)
             and amount * target["amount"] > 0
         ):
@@ -353,13 +408,19 @@ def discrepancies(account, lines, ledger, complete=None, *, comparison=None):
         label = f"{day} · {name} · {amount / 100:,.2f} · {status}"
         if target:
             label += f" · Actual {target['amount'] / 100:,.2f}"
+        payload["reason"] = status
+        payload["suggestion"] = suggest_variance(
+            line, status, target, kind, repeats, nearby, seen
+        )
+        if target:
+            payload.update(actual_amount=target["amount"], actual_date=target["date"])
         payload["label"] = label
         yield (
             digest(
                 str(
                     (
                         account,
-                        line,
+                        line[:4],
                         target and target.get("id"),
                         target and target["amount"],
                     )
@@ -375,12 +436,18 @@ def discrepancies(account, lines, ledger, complete=None, *, comparison=None):
                 start <= x["date"] <= end
                 and x.get("id") not in seen
                 and not x.get("is_child")
+                and not x.get("error")
                 and not x.get("tombstone")
             ):
                 yield (
                     digest(str((account, x["id"], start, end))),
                     "investigate",
                     dict(
-                        label=f"{x['date']} · {x.get('imported_payee') or 'Actual transaction'} · {x['amount'] / 100:,.2f} · Not matched in statement"
+                        actual_amount=x["amount"],
+                        actual_date=x["date"],
+                        merchant=x.get("imported_payee") or "Actual transaction",
+                        reason="Not matched in statement",
+                        suggestion="Check adjacent statements for late postings and check Actual for a manual or duplicate entry.",
+                        label=f"{x['date']} · {x.get('imported_payee') or 'Actual transaction'} · {x['amount'] / 100:,.2f} · Not matched in statement",
                     ),
                 )

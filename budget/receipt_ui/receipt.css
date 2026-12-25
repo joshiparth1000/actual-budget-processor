@@ -487,3 +487,161 @@ header small {
   margin: 0 0 10px;
   font-size: 0.9rem;
 }
+
+#content .choice .reason {
+  display: block;
+  font-weight: 500;
+  margin-top: 6px;
+}
+#content .choice:has(select option:checked:not([value=""])) {
+  border-color: #006e60;
+  background: #f0faf6;
+}
+#selected-count {
+  display: block;
+  font-size: 0.94rem;
+  font-weight: 600;
+  text-align: center;
+}
+main:has(.reconcile),
+main:has(#comparison) {
+  max-width: 1120px;
+}
+.table-scroll {
+  overflow-x: auto;
+}
+#content table {
+  width: 100%;
+  border-collapse: collapse;
+  background: white;
+  font-size: 0.95rem;
+  font-variant-numeric: tabular-nums;
+}
+#content :is(th, td) {
+  padding: 12px;
+  text-align: right;
+  border-bottom: 1px solid #d6e0dd;
+}
+#content tr > :first-child {
+  text-align: left;
+}
+#content thead th {
+  color: #285554;
+  background: #f1f7f5;
+  font-size: 0.87rem;
+}
+#content .compare tbody tr:last-child {
+  font-weight: 750;
+  background: #dcefe9;
+}
+#content .compare td:last-child,
+#content .reconcile td:nth-child(4) {
+  color: #074f48;
+  font-weight: 700;
+}
+.reconcile {
+  margin: 12px 0;
+}
+.reconcile th[scope="row"] {
+  max-width: 21rem;
+  overflow-wrap: anywhere;
+}
+.reconcile th span {
+  display: block;
+  font-size: 0.86rem;
+  font-weight: 400;
+  color: #536464;
+}
+.reconcile td:last-child {
+  width: 14rem;
+}
+#content .reconcile select {
+  margin: 0;
+  min-height: 44px;
+}
+#content .reconcile tr.choice:has(select option:checked:not([value=""])) {
+  background: #e2f5ee;
+}
+#content form:has(.reconcile) footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+#content form:has(.reconcile) footer button {
+  width: auto;
+}
+#comparison .compare :is(th, td) {
+  white-space: nowrap;
+}
+@media (max-width: 820px) {
+  #content .reconcile thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .reconcile,
+  .reconcile tbody {
+    display: block;
+    background: transparent;
+  }
+  #content .reconcile tr.choice {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 14px;
+    border: 1px solid #cad8d3;
+    border-radius: 14px;
+    background: white;
+  }
+  #content .reconcile tr.choice[hidden] {
+    display: none;
+  }
+  #content .reconcile tr > :is(:first-child, :last-child) {
+    grid-column: 1/-1;
+    width: 100%;
+    max-width: none;
+  }
+  #content .reconcile :is(th, td) {
+    text-align: left;
+    padding: 5px 0;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .reconcile td[data-label]::before {
+    display: block;
+    content: attr(data-label);
+    font-size: 0.77rem;
+    color: #526463;
+    font-weight: 500;
+  }
+  #comparison {
+    padding: 10px;
+  }
+  #comparison .compare :is(th, td) {
+    padding: 9px 4px;
+    font-size: clamp(0.72rem, 3.25vw, 0.95rem);
+  }
+}
+
+.reconcile th .advice {
+  margin-top: 5px;
+  color: #285554;
+  line-height: 1.35;
+}
+#comparison ul {
+  padding-left: 1.15rem;
+  margin: 0 0 12px;
+}
+#comparison li {
+  margin: 6px 0;
+}
+#content .reconcile th[scope="row"] {
+  width: 36%;
+}
+@media (max-width: 820px) {
+  #content .reconcile th[scope="row"] {
+    width: 100%;
+  }
+}
