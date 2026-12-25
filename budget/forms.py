@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 from . import actions
 from .log import log
 from .rules import ZONE
+from .statement_merchants import alias_key
 
 
 def token_for(s, key):
@@ -312,6 +313,7 @@ def discrepancy_row(p, kind, control):
 def choice_form(rows, session, *, inline=False):
     fields = []
     count = 0
+    recommended = 0
     for row in rows.values():
         p = json.loads(row["payload"])
         eligible = row["kind"] == "missing" and p.get("bank_id")
@@ -324,8 +326,12 @@ def choice_form(rows, session, *, inline=False):
                 "later": "Defer for 7 days",
                 "discard": "Discard from review",
             }
+        if inline and row["kind"] == "investigate" and p.get("alias_payee"):
+            recommended += bool(p.get("recommend_alias"))
+            choices = {"alias": "Same merchant · remember", **choices}
         options = "".join(
-            f'<option value="{a}">{label}</option>' for a, label in choices.items()
+            f'<option value="{a}"{" selected" if a == "alias" and p.get("recommend_alias") else ""}>{label}</option>'
+            for a, label in choices.items()
         )
         label = escape(p["label"])
         control = f'<select {attr} aria-label="{label}" name="pick_{escape(row["id"])}"><option value="">Leave pending</option>{options}</select>'
@@ -350,6 +356,11 @@ def choice_form(rows, session, *, inline=False):
         <p class="hint">A dash means no confirmed counterpart. Reviewed leaves Actual unchanged.</p>
         <table class="reconcile"><thead><tr><th>Transaction</th><th>Statement</th><th>Actual</th><th>Difference</th><th>Action</th></tr></thead><tbody>{body}</tbody></table>
         <p hidden id="no-rows">No matching discrepancies. Try another search or filter.</p>"""
+    if recommended:
+        body = (
+            f"<p><strong>Remember is preselected on {recommended} rows.</strong> Check these choices before saving. Select Leave pending to skip a row. Save includes filtered rows.</p>"
+            + body
+        )
     bulk = (
         ""
         if count < 2
@@ -461,6 +472,12 @@ def save(s, data, wake):
                 or (
                     action not in actions.CHOICES[row["kind"]]
                     and not (inline and action == "discard")
+                    and not (
+                        inline
+                        and action == "alias"
+                        and row["kind"] == "investigate"
+                        and json.loads(row["payload"]).get("alias_payee")
+                    )
                 )
             ):
                 return HTMLResponse(
@@ -475,6 +492,23 @@ def save(s, data, wake):
             )
         now = time.time()
         discarded = [row for row, action in selected if action == "discard"]
+        learned = {}
+        for row, action in selected:
+            if action != "alias":
+                continue
+            p = json.loads(row["payload"])
+            source = alias_key(s.key, p["account"], p["merchant"])
+            if learned.setdefault(source, p["alias_payee"]) != p["alias_payee"]:
+                return HTMLResponse(
+                    "Nothing saved. Choose only one payee for each merchant.", 409
+                )
+        if learned:
+            db.executemany(
+                "insert or replace into statement_alias values(?,?)", learned.items()
+            )
+            db.execute(
+                "delete from statement_alias where rowid in (select rowid from statement_alias order by rowid desc limit -1 offset 2000)"
+            )
         discard_rows(db, discarded)
         for row, action in selected:
             if action != "discard":
@@ -496,6 +530,8 @@ def save(s, data, wake):
     if inline:
         deferred = sum(action == "later" for _, action in selected)
         note = f"<p>{deferred} deferred for 7 days.</p>" if deferred else ""
+        if learned:
+            note += f"<p>Remembered {len(learned)} merchant names for future comparisons.</p>"
         if discarded:
             note += f"<p>Discarded {len(discarded)} from review. Comparing the file again can bring them back.</p>"
         title = (

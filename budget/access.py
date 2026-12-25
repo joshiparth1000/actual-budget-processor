@@ -16,7 +16,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse
 from starlette.concurrency import run_in_threadpool
 
-from . import forms, rules, statements
+from . import forms, rules, statement_merchants, statements
 from .log import log
 from .models import Transaction
 
@@ -384,10 +384,9 @@ def mount(app, s, wake):
         if mapped and all_identified and not account:
             account = mapped[0]["account"]
         try:
+            refs = s.api.references()
             accounts = {
-                a["id"]: a["name"]
-                for a in s.api.actual("/accounts")
-                if not a.get("closed")
+                a["id"]: a["name"] for a in refs["accounts"] if not a.get("closed")
             }
         except httpx.HTTPError as exc:
             raise HTTPException(
@@ -427,12 +426,13 @@ def mount(app, s, wake):
                 503,
                 "Could not load transactions from Actual. Nothing was saved. Try Compare with Actual again.",
             ) from exc
-        ledger = [x for x in ledger if x.get("account") == account]
-        comparison = list(statements.matches(lines, ledger))
+        ledger = [dict(x) for x in ledger if x.get("account") == account]
+        aliases = statement_merchants.bindings(s, account, lines, ledger, refs)
+        comparison = list(statements.matches(lines, ledger, aliases=aliases))
         results = [status for status, _ in comparison]
         proposals = list(
             statements.discrepancies(
-                account, lines, ledger, complete, comparison=comparison
+                account, lines, ledger, complete, comparison=comparison, aliases=aliases
             )
         )
         with closing(store.connect()) as db, db:

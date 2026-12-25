@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS receipt_usage(month TEXT PRIMARY KEY,micros INTEGER,c
 CREATE TABLE IF NOT EXISTS receipt_learning(product TEXT PRIMARY KEY,category TEXT,streak INTEGER);
 CREATE TABLE IF NOT EXISTS proposal(id TEXT PRIMARY KEY,kind TEXT,payload TEXT,state TEXT DEFAULT 'pending',version INTEGER DEFAULT 1,due REAL DEFAULT 0,issued REAL,decision TEXT,decided REAL,attempts INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS proposal_state ON proposal(state,due);
+CREATE TABLE IF NOT EXISTS statement_alias(source TEXT PRIMARY KEY,payee TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS statement_account(binding TEXT PRIMARY KEY,account TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS statement_file(account TEXT,hash TEXT,stamp REAL,PRIMARY KEY(account,hash));
 CREATE TABLE IF NOT EXISTS digest_delivery(id TEXT PRIMARY KEY,kind TEXT,members TEXT,created REAL);

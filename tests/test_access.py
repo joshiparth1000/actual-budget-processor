@@ -479,11 +479,11 @@ def test_dual_date_match_and_recheck(review):
     assert list(statements.compare(lines, [dict(ledger, date="2026-01-13")])) == [
         "No match"
     ]
-    assert list(
-        statements.compare(
-            lines, [ledger, dict(ledger, id="second", date="2026-01-01")]
-        )
-    ) == ["Ambiguous"]
+    second = dict(ledger, id="second", date="2026-01-01")
+    assert list(statements.matches(lines, [ledger, second])) == [("Matched", second)]
+    assert list(statements.compare(lines, [ledger, dict(ledger, id="tie")])) == [
+        "Ambiguous"
+    ]
     s.api.existing = [ledger]
     assert (
         actions.apply_statement(s, "missing", json.loads(row["payload"])) == "existing"
@@ -734,3 +734,87 @@ def test_partial_discard_and_stale_snapshot(review):
     assert c.post("/access/submit", data=form).status_code == 409
     assert len(s.store.run("select id from proposal where state='inline'")) == 1
     assert not s.api.writes
+
+
+def test_statement_remember_recommendation(review):
+    s, c = review
+    refs = dict(s.api.references(), payees=[dict(id="p", name="Blue River")])
+    s.api.references = lambda: refs
+    s.api.existing = [
+        dict(
+            id=str(i),
+            account="a",
+            date=f"2026-01-0{i}",
+            amount=-100 * i,
+            payee="p",
+            imported_payee="Unfamiliar",
+        )
+        for i in range(1, 5)
+    ]
+    data = b"Date,Description,Amount\n2026-01-01,BR 123,-1\n2026-01-02,BR 123,-2\n2026-01-03,BR 123,-3\n2026-01-04,Other,-4\n"
+    page = statement_page(s, c, data)
+    assert page.count('value="alias" selected') == 3
+    assert page.count('value="alias">') == 1
+    assert "Leave pending unless" in page
+    assert not s.store.run("select * from statement_alias")
+    session, _ = choices(page)
+    fields = re.findall(
+        'name="(pick_[^"]+)"><option value="">Leave pending</option><option value="alias" selected',
+        page,
+    )
+    assert len(fields) == 3
+    response = c.post(
+        "/access/submit?review=1",
+        data={"session": session, **{field: "alias" for field in fields}},
+    )
+    assert response.status_code == 200
+    assert len(s.store.run("select * from statement_alias")) == 1
+    assert "3 of 4 matched" in statement_page(s, c, data)
+    assert not s.api.writes
+
+
+def test_statement_combined_charges_review_only():
+    lines = statements.parse(
+        "bank.csv",
+        b"Date,Description,Amount\n2026-01-01,Store,-1\n2026-01-02,Store,-1\n",
+    )
+    ledger = [dict(id="a", date="2026-01-01", amount=-200, imported_payee="Store")]
+    props = list(statements.discrepancies("a", lines, ledger))
+    assert len(props) == 2
+    assert all(
+        k == "investigate" and "combined purchase" in p["suggestion"]
+        for _, k, p in props
+    )
+    entries = [dict(ledger[0], id=str(i), amount=-50) for i in range(2)]
+    assert (
+        "Possible split"
+        in next(statements.discrepancies("a", lines[:1], entries))[2]["suggestion"]
+    )
+
+
+def test_statement_priority_and_payment():
+    lines = statements.parse(
+        "bank.csv",
+        b"Date,Description,Amount\n2026-01-01,Store,-1\n2026-01-02,Store,-1\n2026-01-03,Card Autopay,100\n",
+    )
+    entry = dict(
+        id="a",
+        date="2026-01-01",
+        amount=-100,
+        imported_payee="Store",
+        imported_id="bankref",
+    )
+    transfer = dict(id="b", date="2026-01-04", amount=10000, transfer_id="link")
+    lines = list(lines)
+    lines[1] = lines[1]._replace(bank_id="bankref")
+    assert list(statements.compare(lines, [entry, transfer])) == [
+        "Ambiguous",
+        "Matched",
+        "Matched",
+    ]
+    assert list(statements.compare(lines[2:], [dict(transfer, transfer_id=None)])) == [
+        "No match"
+    ]
+    assert list(statements.compare([lines[0]._replace(bank_id="wrong")], [entry])) == [
+        "Conflicting bank identifiers"
+    ]
