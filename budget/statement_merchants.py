@@ -24,6 +24,36 @@ def merchant_key(name):
     return text.replace(" ", "")
 
 
+def brand_prefix(key, normalized_name):
+    """Match complete leading words, including possessives split by normalization."""
+    if (
+        len(key) < 5
+        or not key.isalpha()
+        or key
+        in {
+            "PAYMENT",
+            "PURCHASE",
+            "DEBIT",
+            "CREDIT",
+            "TRANSFER",
+            "ONLINE",
+            "STORE",
+            "MARKET",
+            "SQUARE",
+            "PAYPAL",
+            "CHECKCARD",
+            "RESTAURANT",
+        }
+    ):
+        return False
+    prefix = ""
+    for word in normalized_name.split()[:-1]:
+        prefix += word
+        if len(prefix) >= len(key):
+            return prefix == key
+    return False
+
+
 def location_base(name):
     """Keep the full merchant before an explicit location, never an arbitrary prefix."""
     base, _, place = norm(name).partition(" AT ")

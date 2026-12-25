@@ -449,3 +449,41 @@ def test_location_suffix_matching():
         assert list(statements.compare([line], [dict(entry, **change)])) != ["Matched"]
     exact = line._replace(name="Example Market")
     assert list(statements.compare([line, exact], [entry])) == ["Ambiguous", "Matched"]
+
+
+def test_brand_prefix_requires_unique_exact_purchase():
+    line = statements.Line(
+        TODAY, -1500, "Dove's #1234 OUTSIDE", "", TODAY + timedelta(days=1)
+    )
+    entry = dict(ledger(TODAY), id="one", imported_payee="Dove’s Roadside Stores")
+    assert list(statements.compare([line], [entry])) == ["Matched"]
+    assert list(
+        statements.compare(
+            [line],
+            [dict(entry, imported_payee="", statement_payee="Doves Roadside Stores")],
+        )
+    ) == ["Matched"]
+    assert list(
+        statements.compare(
+            [line], [entry, dict(entry, id="two", imported_payee="Doves Cafe")]
+        )
+    ) == ["Ambiguous"]
+    assert list(statements.compare([line, line], [entry])) == ["Ambiguous", "Ambiguous"]
+    assert list(
+        statements.compare([line._replace(bank_id="a")], [dict(entry, imported_id="b")])
+    ) == ["Conflicting bank identifiers"]
+    for change in (
+        dict(imported_payee="Dovesville Stores"),
+        dict(date=line.posted.isoformat()),
+        dict(amount=-1400),
+        dict(amount=1500),
+        dict(transfer_id="t"),
+    ):
+        assert list(statements.compare([line], [dict(entry, **change)])) == ["No match"]
+    for name in ("PayPal", "Shop"):
+        assert list(
+            statements.compare(
+                [line._replace(name=name)],
+                [dict(entry, imported_payee=name + " Roadside Stores")],
+            )
+        ) == ["No match"]
